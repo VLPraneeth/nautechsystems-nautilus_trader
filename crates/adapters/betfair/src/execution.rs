@@ -1,0 +1,4968 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+//! Live execution client for the Betfair adapter.
+//!
+//! # Stream reconnect lifecycle
+//!
+//! On every reconnect (second `Connection` message), the OCM handler raises
+//! both `pending_resync` (drains buffered OCMs on the next command) and
+//! `is_reconciling` (halts exposure-increasing commands). The reconnect
+//! background task then refreshes the session, fetches account state, and
+//! pulls a `list_current_orders` mass status to recover any fills that
+//! completed and rolled off the unmatched book during the gap. Once the
+//! mass status is dispatched the halt clears.
+//!
+//! While `is_reconciling` is set, `submit_order` and `submit_order_list`
+//! emit `OrderDenied` with `STREAM_RECONCILING`; cancels and modifies
+//! pass through unchanged. The halt is fail-open: a transient reconnect
+//! failure clears the flag rather than locking trading indefinitely,
+//! consistent with the rest of Nautilus.
+
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use ahash::AHashSet;
+use async_trait::async_trait;
+use nautilus_common::{
+    clients::ExecutionClient,
+    live::{
+        get_runtime,
+        runner::{get_data_event_sender, get_exec_event_sender},
+    },
+    messages::{
+        DataEvent, ExecutionReport,
+        execution::{
+            BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
+            GenerateFillReportsBuilder, GenerateOrderStatusReports,
+            GenerateOrderStatusReportsBuilder, ModifyOrder, QueryOrder, SubmitOrder,
+            SubmitOrderList,
+        },
+    },
+};
+use nautilus_core::{
+    MUTEX_POISONED, UUID4, UnixNanos,
+    datetime::NANOSECONDS_IN_SECOND,
+    time::{AtomicTime, get_atomic_clock_realtime},
+};
+use nautilus_live::{ExecutionClientCore, ExecutionEventEmitter};
+use nautilus_model::{
+    accounts::AccountAny,
+    data::Data,
+    enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
+    events::{
+        OrderAccepted, OrderCanceled, OrderDeniedReason, OrderEventAny, OrderFillVoided,
+        OrderFilled, OrderUpdated,
+    },
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
+    },
+    instruments::InstrumentAny,
+    orders::Order,
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport},
+    types::{AccountBalance, Currency, MarginBalance},
+};
+use nautilus_network::socket::TcpMessageHandler;
+use rust_decimal::Decimal;
+use tokio::task::JoinHandle;
+use ustr::Ustr;
+
+use crate::{
+    common::{
+        consts::{
+            BETFAIR_VENUE, METHOD_CANCEL_ORDERS, METHOD_GET_ACCOUNT_FUNDS,
+            METHOD_LIST_CURRENT_ORDERS, METHOD_PLACE_ORDERS, METHOD_REPLACE_ORDERS,
+        },
+        credential::BetfairCredential,
+        enums::{
+            BetfairOrderStatus, BetfairOrderType, BetfairSide, BetfairTimeInForce,
+            ExecutionReportErrorCode, ExecutionReportStatus, InstructionReportErrorCode,
+            InstructionReportStatus, OrderProjection, PersistenceType, StreamingOrderStatus,
+            StreamingSide,
+        },
+        parse::{
+            extract_market_id, extract_selection_id, make_customer_order_ref,
+            make_customer_order_ref_legacy, make_instrument_id, parse_account_state,
+            parse_betfair_price, parse_betfair_quantity, parse_betfair_timestamp,
+            parse_millis_timestamp,
+        },
+        types::{BetId, OrderSyncEntry},
+    },
+    config::BetfairExecConfig,
+    data::custom_data_with_instrument,
+    data_types::{BetfairOrderVoided, register_betfair_custom_data},
+    http::{
+        client::BetfairHttpClient,
+        models::{
+            AccountFundsResponse, CancelExecutionReport, CancelInstruction, CancelOrdersParams,
+            CurrentOrderSummary, CurrentOrderSummaryReport, LimitOnCloseOrder, LimitOrder,
+            ListCurrentOrdersParams, MarketOnCloseOrder, MarketVersion, PlaceExecutionReport,
+            PlaceInstruction, PlaceInstructionReport, PlaceOrdersParams, ReplaceExecutionReport,
+            ReplaceInstruction, ReplaceInstructionReport, ReplaceOrdersParams, TimeRange,
+        },
+        parse::{parse_current_order_fill_report, parse_current_order_report},
+    },
+    stream::{
+        client::BetfairStreamClient,
+        config::BetfairStreamConfig,
+        messages::{
+            OCM, OrderMarketChange, OrderRunnerChange, StreamMessage, UnmatchedOrder, stream_decode,
+        },
+        ocm::OcmState,
+        parse::{FillVoidAllocation, has_cancel_quantity, parse_order_status_report},
+    },
+};
+
+/// Betfair live execution client.
+#[derive(Debug)]
+pub struct BetfairExecutionClient {
+    core: ExecutionClientCore,
+    clock: &'static AtomicTime,
+    emitter: ExecutionEventEmitter,
+    http_client: Arc<BetfairHttpClient>,
+    stream_client: Option<Arc<BetfairStreamClient>>,
+    credential: BetfairCredential,
+    stream_config: BetfairStreamConfig,
+    config: BetfairExecConfig,
+    currency: Currency,
+    ocm_state: Arc<Mutex<OcmState>>,
+    pending_resync: Arc<AtomicBool>,
+    is_reconciling: Arc<AtomicBool>,
+    replay_buffer: Arc<Mutex<Vec<OCM>>>,
+    pending_tasks: Mutex<Vec<JoinHandle<()>>>,
+    keep_alive_handle: Option<JoinHandle<()>>,
+    account_refresh_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    account_state_handle: Option<JoinHandle<()>>,
+    reconnect_handle: Option<JoinHandle<()>>,
+}
+
+impl BetfairExecutionClient {
+    /// Creates a new [`BetfairExecutionClient`] instance.
+    #[must_use]
+    pub fn new(
+        core: ExecutionClientCore,
+        http_client: BetfairHttpClient,
+        credential: BetfairCredential,
+        stream_config: BetfairStreamConfig,
+        config: BetfairExecConfig,
+        currency: Currency,
+    ) -> Self {
+        let clock = get_atomic_clock_realtime();
+        let emitter = ExecutionEventEmitter::new(
+            clock,
+            core.trader_id,
+            core.account_id,
+            AccountType::Betting,
+            None,
+        );
+
+        Self {
+            core,
+            clock,
+            emitter,
+            http_client: Arc::new(http_client),
+            stream_client: None,
+            credential,
+            stream_config,
+            config,
+            currency,
+            ocm_state: Arc::new(Mutex::new(OcmState::default())),
+            pending_resync: Arc::new(AtomicBool::new(false)),
+            is_reconciling: Arc::new(AtomicBool::new(false)),
+            replay_buffer: Arc::new(Mutex::new(Vec::new())),
+            pending_tasks: Mutex::new(Vec::new()),
+            keep_alive_handle: None,
+            account_refresh_tx: None,
+            account_state_handle: None,
+            reconnect_handle: None,
+        }
+    }
+
+    /// Returns true while post-reconnect reconciliation is in flight.
+    #[must_use]
+    pub fn is_reconciling(&self) -> bool {
+        self.is_reconciling.load(Ordering::Acquire)
+    }
+
+    fn spawn_task<F>(&self, description: &'static str, fut: F)
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let runtime = get_runtime();
+        let handle = runtime.spawn(async move {
+            if let Err(e) = fut.await {
+                log::warn!("{description} failed: {e:?}");
+            }
+        });
+
+        let mut tasks = self.pending_tasks.lock().expect(MUTEX_POISONED);
+        tasks.retain(|handle| !handle.is_finished());
+        tasks.push(handle);
+    }
+
+    fn reconcile_market_ids(&self) -> Option<Vec<String>> {
+        if self.config.reconcile_market_ids_only
+            && let Some(ids) = &self.config.reconcile_market_ids
+        {
+            return Some(ids.clone());
+        }
+        self.config.stream_market_ids_filter.clone()
+    }
+
+    /// Returns the market version for price protection on order placement.
+    ///
+    /// When `use_market_version` is enabled, reads the `version` field from
+    /// the instrument's `info` metadata. Betfair lapses orders submitted with
+    /// a stale version rather than matching against a moved book.
+    fn get_market_version(&self, instrument_id: &InstrumentId) -> Option<MarketVersion> {
+        if !self.config.use_market_version {
+            return None;
+        }
+
+        let cache = self.core.cache();
+        let instrument = cache.instrument(instrument_id)?;
+
+        if let InstrumentAny::Betting(betting) = instrument {
+            let version = betting.info.as_ref()?.get_i64("version")?;
+            return Some(MarketVersion {
+                version: Some(version),
+            });
+        }
+
+        None
+    }
+
+    /// Pre-populates OCM state from cached orders to prevent duplicate fills
+    /// and terminal events after reconnect.
+    fn sync_ocm_state_from_cache(&self) {
+        let cache = self.core.cache();
+        let venue = *BETFAIR_VENUE;
+        let orders = cache.orders(Some(&venue), None, None, None, None);
+
+        let order_data: Vec<OrderSyncEntry> = orders
+            .iter()
+            .filter_map(|order| {
+                let venue_order_id = order.venue_order_id()?;
+                let bet_id = venue_order_id.to_string();
+                let filled_qty = order.filled_qty().as_decimal();
+                let avg_px = order.avg_px().map_or(Decimal::ZERO, |px| {
+                    Decimal::try_from(px).unwrap_or(Decimal::ZERO)
+                });
+                let trade_ids = order
+                    .trade_ids()
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>();
+                Some(OrderSyncEntry {
+                    bet_id,
+                    client_order_id: order.client_order_id(),
+                    filled_qty,
+                    avg_px,
+                    is_closed: order.is_closed(),
+                    trade_ids,
+                })
+            })
+            .collect();
+        let replay_fills = orders
+            .iter()
+            .filter_map(|order| {
+                let bet_id = order.venue_order_id()?.to_string();
+                let events = order.events();
+                let fills = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        OrderEventAny::Filled(fill) => {
+                            let voided_qty = events
+                                .iter()
+                                .rev()
+                                .find_map(|candidate| match candidate {
+                                    OrderEventAny::FillVoided(voided)
+                                        if voided.trade_id == fill.trade_id =>
+                                    {
+                                        Some(voided.voided_qty.as_decimal())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(Decimal::ZERO);
+                            Some((
+                                fill.trade_id,
+                                fill.last_qty.as_decimal(),
+                                fill.last_px,
+                                voided_qty,
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                Some((bet_id, order.voided_qty().as_decimal(), fills))
+            })
+            .collect::<Vec<_>>();
+
+        let mut state = self.ocm_state.lock().expect(MUTEX_POISONED);
+        state.sync_from_orders(&order_data);
+
+        for (bet_id, voided_qty, fills) in replay_fills {
+            for (trade_id, quantity, price, fill_voided_qty) in fills {
+                state.fill_tracker.sync_fill_lot(
+                    &bet_id,
+                    trade_id,
+                    quantity,
+                    price,
+                    fill_voided_qty,
+                );
+            }
+            state.fill_tracker.sync_voided_qty(&bet_id, voided_qty);
+        }
+
+        log::debug!("Synced OCM state from {} cached orders", order_data.len());
+    }
+
+    /// Resyncs OCM state from cache and drains any OCMs the network handler
+    /// buffered while waiting (cache is `!Send` so this must run on the
+    /// engine thread).
+    fn process_pending_resync(&self) {
+        if !self.core.is_connected() {
+            return;
+        }
+
+        if !self.pending_resync.load(Ordering::Acquire) {
+            return;
+        }
+
+        let data_sender = get_data_event_sender();
+        let market_ids_filter = self
+            .config
+            .stream_market_ids_filter
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect::<ahash::AHashSet<String>>());
+
+        // Sync only at the start: per-iteration re-sync would clobber
+        // tracker updates `process_ocm` just made with a staler cache view.
+        self.sync_ocm_state_from_cache();
+
+        loop {
+            let mut buf = self.replay_buffer.lock().expect(MUTEX_POISONED);
+            if buf.is_empty() {
+                self.pending_resync.store(false, Ordering::Release);
+                return;
+            }
+            let drained: Vec<OCM> = std::mem::take(&mut *buf);
+            drop(buf);
+
+            for ocm in &drained {
+                Self::process_ocm(
+                    ocm,
+                    self.core.account_id,
+                    self.currency,
+                    &self.emitter,
+                    &self.ocm_state,
+                    &data_sender,
+                    market_ids_filter.as_ref(),
+                    self.config.ignore_external_orders,
+                    self.account_refresh_tx.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Clears the resync flag and replay buffer so post-shutdown
+    /// `is_connected()` polls don't dispatch buffered OCMs.
+    fn clear_resync_state(&self) {
+        let mut buf = self.replay_buffer.lock().expect(MUTEX_POISONED);
+        buf.clear();
+        self.pending_resync.store(false, Ordering::Release);
+
+        // An aborted reconnect must not leave submits permanently halted
+        self.is_reconciling.store(false, Ordering::Release);
+    }
+
+    fn abort_pending_tasks(&self) {
+        let mut tasks = self.pending_tasks.lock().expect(MUTEX_POISONED);
+        for handle in tasks.drain(..) {
+            handle.abort();
+        }
+    }
+
+    fn abort_background_tasks(&mut self) {
+        if let Some(handle) = self.keep_alive_handle.take() {
+            handle.abort();
+        }
+
+        if let Some(handle) = self.account_state_handle.take() {
+            handle.abort();
+        }
+        self.account_refresh_tx = None;
+
+        if let Some(handle) = self.reconnect_handle.take() {
+            handle.abort();
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn create_ocm_handler(
+        emitter: ExecutionEventEmitter,
+        account_id: AccountId,
+        currency: Currency,
+        ocm_state: Arc<Mutex<OcmState>>,
+        data_sender: tokio::sync::mpsc::UnboundedSender<DataEvent>,
+        market_ids_filter: Option<ahash::AHashSet<String>>,
+        ignore_external_orders: bool,
+        reconnect_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        pending_resync: Arc<AtomicBool>,
+        is_reconciling: Arc<AtomicBool>,
+        replay_buffer: Arc<Mutex<Vec<OCM>>>,
+        account_refresh_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> TcpMessageHandler {
+        let has_initial_connection = Arc::new(AtomicBool::new(false));
+
+        Arc::new(move |data: &[u8]| {
+            let msg = match stream_decode(data) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    log::warn!("Failed to decode stream message: {e}");
+                    return;
+                }
+            };
+
+            match msg {
+                StreamMessage::OrderChange(ocm) => {
+                    if ocm.is_heartbeat() {
+                        return;
+                    }
+
+                    // Lock spans the flag check so the drainer's clear-flag
+                    // step cannot race a producer push
+                    let mut buf = replay_buffer.lock().expect(MUTEX_POISONED);
+                    if pending_resync.load(Ordering::Acquire) {
+                        buf.push(ocm);
+                        return;
+                    }
+                    drop(buf);
+
+                    Self::process_ocm(
+                        &ocm,
+                        account_id,
+                        currency,
+                        &emitter,
+                        &ocm_state,
+                        &data_sender,
+                        market_ids_filter.as_ref(),
+                        ignore_external_orders,
+                        Some(&account_refresh_tx),
+                    );
+                }
+                StreamMessage::Connection(_) => {
+                    if has_initial_connection.swap(true, Ordering::SeqCst) {
+                        log::info!("Betfair execution stream reconnected");
+                        pending_resync.store(true, Ordering::Release);
+                        is_reconciling.store(true, Ordering::Release);
+                        let _ = reconnect_tx.send(());
+                    } else {
+                        log::debug!("Betfair execution stream connected");
+                    }
+                }
+                StreamMessage::Status(status) => {
+                    if status.connection_closed {
+                        log::warn!(
+                            "Betfair execution stream closed: {:?} - {:?}",
+                            status.error_code,
+                            status.error_message,
+                        );
+                    }
+                }
+                StreamMessage::MarketChange(_)
+                | StreamMessage::RaceChange(_)
+                | StreamMessage::CricketChange(_) => {}
+            }
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn process_ocm(
+        ocm: &OCM,
+        account_id: AccountId,
+        currency: Currency,
+        emitter: &ExecutionEventEmitter,
+        ocm_state: &Arc<Mutex<OcmState>>,
+        data_sender: &tokio::sync::mpsc::UnboundedSender<DataEvent>,
+        market_ids_filter: Option<&ahash::AHashSet<String>>,
+        ignore_external_orders: bool,
+        account_refresh_tx: Option<&tokio::sync::mpsc::UnboundedSender<()>>,
+    ) {
+        let Some(order_changes) = &ocm.oc else {
+            return;
+        };
+
+        let ts_event = parse_millis_timestamp(ocm.pt);
+        let ts_init = ts_event;
+        let context = OcmProcessingContext {
+            account_id,
+            currency,
+            emitter,
+            ocm_state,
+            data_sender,
+            ignore_external_orders,
+            account_refresh_tx,
+            ts_event,
+            ts_init,
+        };
+
+        for omc in order_changes {
+            Self::process_order_market_change(omc, market_ids_filter, &context);
+        }
+    }
+
+    fn process_order_market_change(
+        omc: &OrderMarketChange,
+        market_ids_filter: Option<&ahash::AHashSet<String>>,
+        context: &OcmProcessingContext<'_>,
+    ) {
+        if market_ids_filter.is_some_and(|filter| !filter.contains(&omc.id)) {
+            return;
+        }
+
+        for runner_change in omc.orc.as_deref().unwrap_or_default() {
+            Self::process_order_runner_change(&omc.id, runner_change, context);
+        }
+    }
+
+    fn process_order_runner_change(
+        market_id: &str,
+        runner_change: &OrderRunnerChange,
+        context: &OcmProcessingContext<'_>,
+    ) {
+        let handicap = runner_change.hc.unwrap_or(Decimal::ZERO);
+        let instrument_id = make_instrument_id(market_id, runner_change.id, handicap);
+
+        for order in runner_change.uo.as_deref().unwrap_or_default() {
+            let has_customer_ref = order
+                .rfo
+                .as_deref()
+                .is_some_and(|customer_ref| !customer_ref.is_empty());
+
+            if context.ignore_external_orders && !has_customer_ref {
+                continue;
+            }
+
+            let processed = Self::process_unmatched_order(
+                order,
+                instrument_id,
+                context.account_id,
+                context.currency,
+                context.emitter,
+                context.ocm_state,
+                context.ts_event,
+                context.ts_init,
+            );
+
+            if processed
+                && order.sv.is_some_and(|size| size > Decimal::ZERO)
+                && let Some(tx) = context.account_refresh_tx
+            {
+                let _ = tx.send(());
+            }
+
+            Self::publish_legacy_order_voided(order, instrument_id, context);
+        }
+    }
+
+    fn publish_legacy_order_voided(
+        order: &UnmatchedOrder,
+        instrument_id: InstrumentId,
+        context: &OcmProcessingContext<'_>,
+    ) {
+        if order.status != StreamingOrderStatus::ExecutionComplete {
+            return;
+        }
+        let Some(size_voided) = order.sv.filter(|size| *size > Decimal::ZERO) else {
+            return;
+        };
+        let side = match order.side {
+            StreamingSide::Back => "BACK",
+            StreamingSide::Lay => "LAY",
+        };
+        let voided = BetfairOrderVoided::new(
+            instrument_id,
+            order.rfo.as_deref().unwrap_or("").to_string(),
+            order.id.clone(),
+            size_voided,
+            order.p,
+            order.s,
+            side.to_string(),
+            order.avp,
+            order.sm,
+            String::new(),
+            context.ts_event,
+            context.ts_init,
+        );
+
+        log::debug!(
+            "Order voided: bet_id={}, size_voided={size_voided}",
+            order.id
+        );
+        let custom = custom_data_with_instrument(Arc::new(voided), instrument_id);
+
+        if let Err(e) = context
+            .data_sender
+            .send(DataEvent::Data(Data::Custom(custom)))
+        {
+            log::warn!("Failed to send voided event: {e}");
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn process_unmatched_order(
+        uo: &UnmatchedOrder,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+        currency: Currency,
+        emitter: &ExecutionEventEmitter,
+        ocm_state: &Arc<Mutex<OcmState>>,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> bool {
+        let context = UnmatchedOrderContext {
+            order: uo,
+            instrument_id,
+            account_id,
+            currency,
+            emitter,
+            ts_event,
+            ts_init,
+        };
+        let mut report =
+            match parse_order_status_report(uo, instrument_id, account_id, ts_event, ts_init) {
+                Ok(report) => report,
+                Err(e) => {
+                    log::warn!("Failed to parse order status report for {instrument_id}: {e}");
+                    return false;
+                }
+            };
+
+        let Ok(mut state) = ocm_state.lock() else {
+            log::error!("OcmState mutex poisoned");
+            return false;
+        };
+
+        if state.terminal_orders.contains(&uo.id) && !state.fill_tracker.has_unseen_fill_void(uo) {
+            return false;
+        }
+
+        let resolved_client_order_id = state.resolve_client_order_id(uo.rfo.as_deref());
+
+        // Patch the truncated rfo-derived client_order_id with the full
+        // resolved value so downstream reconciliation matches correctly.
+        if resolved_client_order_id.is_some() {
+            report.client_order_id = resolved_client_order_id;
+        }
+
+        if uo.status == StreamingOrderStatus::ExecutionComplete
+            && has_cancel_quantity(uo)
+            && let Some(ref client_oid) = resolved_client_order_id
+            && state.should_suppress_cancel(client_oid, &uo.id)
+        {
+            log::debug!(
+                "Suppressing cancel for bet_id={} (pending replace or already replaced)",
+                uo.id,
+            );
+            return false;
+        }
+
+        if let Some(client_oid) = resolved_client_order_id {
+            state.stream_reported_client_orders.insert(client_oid);
+        }
+
+        // Tracked orders take the direct-event path, not reports (routing contract,
+        // developer_guide/adapters.md): direct terminal events stay authoritative instead
+        // of being deferred by reconciliation while the order is locally `PendingCancel`.
+        let tracked = resolved_client_order_id.and_then(|client_oid| {
+            state
+                .order_strategy_id(&client_oid)
+                .map(|strategy_id| (client_oid, strategy_id))
+        });
+
+        let (fill, fill_voids) = Self::derive_fill_changes(&context, &mut state);
+
+        if report.order_status == OrderStatus::Canceled
+            && let Some(reason) = report.cancel_reason.as_deref()
+        {
+            log::debug!(
+                "Betfair order {} ({}) canceled: reason={}, matched={}, canceled={}, lapsed={}, voided={}",
+                report
+                    .client_order_id
+                    .unwrap_or_else(|| ClientOrderId::from(uo.id.as_str())),
+                uo.id,
+                reason,
+                uo.sm.unwrap_or(Decimal::ZERO),
+                uo.sc.unwrap_or(Decimal::ZERO),
+                uo.sl.unwrap_or(Decimal::ZERO),
+                uo.sv.unwrap_or(Decimal::ZERO),
+            );
+        }
+
+        let emitted = if let Some((client_order_id, strategy_id)) = tracked {
+            Self::emit_tracked_order_events(
+                &context,
+                &mut state,
+                &report,
+                client_order_id,
+                strategy_id,
+                fill,
+                fill_voids,
+            )
+        } else {
+            Self::emit_untracked_order_reports(&context, report, resolved_client_order_id, fill);
+            true
+        };
+
+        if !emitted {
+            return false;
+        }
+
+        if uo.status == StreamingOrderStatus::ExecutionComplete {
+            state.mark_terminal_order(uo.id.clone());
+
+            if let Some(ref client_oid) = resolved_client_order_id {
+                state.cleanup_terminal_order(client_oid);
+            }
+        }
+
+        true
+    }
+
+    fn derive_fill_changes(
+        context: &UnmatchedOrderContext<'_>,
+        state: &mut OcmState,
+    ) -> (Option<FillReport>, Vec<FillVoidAllocation>) {
+        let order = context.order;
+        let has_applied_fill_lots = state.fill_tracker.has_fill_lots(&order.id);
+        let size_matched = order.sm.unwrap_or(Decimal::ZERO);
+        let size_voided = order.sv.unwrap_or(Decimal::ZERO);
+        let gross_matched = size_matched + size_voided;
+        let mut cumulative = order.clone();
+        cumulative.sm = Some(if has_applied_fill_lots {
+            gross_matched
+        } else {
+            size_matched
+        });
+        let fill = state.fill_tracker.maybe_fill_report(
+            &cumulative,
+            order.s,
+            context.instrument_id,
+            context.account_id,
+            context.currency,
+            context.ts_event,
+            context.ts_init,
+        );
+
+        if has_applied_fill_lots {
+            return (fill, state.fill_tracker.maybe_fill_voids(order));
+        }
+
+        // A first-seen snapshot has no proof that Nautilus applied the voided portion.
+        // Only anchor gross lifecycle quantity after emitting a surviving fill lot.
+        if fill.is_some() {
+            state.fill_tracker.sync_order(
+                &order.id,
+                gross_matched,
+                order.avp.unwrap_or(Decimal::ZERO),
+            );
+        }
+        state.fill_tracker.sync_voided_qty(&order.id, size_voided);
+        (fill, Vec::new())
+    }
+
+    fn emit_tracked_order_events(
+        context: &UnmatchedOrderContext<'_>,
+        state: &mut OcmState,
+        report: &OrderStatusReport,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        fill: Option<FillReport>,
+        fill_voids: Vec<FillVoidAllocation>,
+    ) -> bool {
+        if state.mark_accepted(client_order_id) {
+            let accepted = OrderAccepted::new(
+                context.emitter.trader_id(),
+                strategy_id,
+                context.instrument_id,
+                client_order_id,
+                report.venue_order_id,
+                context.account_id,
+                UUID4::new(),
+                report.ts_accepted,
+                context.ts_init,
+                false,
+            );
+            context
+                .emitter
+                .send_order_event(OrderEventAny::Accepted(accepted));
+        }
+
+        let causation_id = fill.map(|fill_report| {
+            Self::emit_tracked_fill(context, report, client_order_id, strategy_id, &fill_report)
+        });
+
+        if !Self::emit_fill_voids(
+            context,
+            report,
+            client_order_id,
+            strategy_id,
+            fill_voids,
+            causation_id,
+        ) {
+            return false;
+        }
+
+        if report.order_status == OrderStatus::Canceled {
+            let canceled = OrderCanceled::new(
+                context.emitter.trader_id(),
+                strategy_id,
+                context.instrument_id,
+                client_order_id,
+                UUID4::new(),
+                report.ts_last,
+                context.ts_init,
+                false,
+                Some(report.venue_order_id),
+                Some(context.account_id),
+            );
+            context
+                .emitter
+                .send_order_event(OrderEventAny::Canceled(canceled));
+        }
+
+        true
+    }
+
+    fn emit_tracked_fill(
+        context: &UnmatchedOrderContext<'_>,
+        report: &OrderStatusReport,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        fill_report: &FillReport,
+    ) -> UUID4 {
+        log::debug!(
+            "Fill: bet_id={}, last_qty={}, last_px={}",
+            context.order.id,
+            fill_report.last_qty,
+            fill_report.last_px,
+        );
+        let filled = OrderFilled::new(
+            context.emitter.trader_id(),
+            strategy_id,
+            context.instrument_id,
+            client_order_id,
+            fill_report.venue_order_id,
+            context.account_id,
+            fill_report.trade_id,
+            fill_report.order_side,
+            report.order_type,
+            fill_report.last_qty,
+            fill_report.last_px,
+            context.currency,
+            fill_report.liquidity_side,
+            UUID4::new(),
+            fill_report.ts_event,
+            context.ts_init,
+            false,
+            fill_report.venue_position_id,
+            Some(fill_report.commission),
+            None,
+        );
+        let event_id = filled.event_id;
+        context
+            .emitter
+            .send_order_event(OrderEventAny::Filled(filled));
+        event_id
+    }
+
+    fn emit_fill_voids(
+        context: &UnmatchedOrderContext<'_>,
+        report: &OrderStatusReport,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        fill_voids: Vec<FillVoidAllocation>,
+        mut causation_id: Option<UUID4>,
+    ) -> bool {
+        if fill_voids.is_empty() {
+            return Self::emit_terminal_fill_void(
+                context,
+                report,
+                client_order_id,
+                strategy_id,
+                causation_id,
+            );
+        }
+
+        for allocation in fill_voids {
+            let correction_id = Ustr::from(&format!(
+                "{}-sv-{}-{}",
+                context.order.id,
+                context.order.sv.unwrap_or(Decimal::ZERO).normalize(),
+                allocation.trade_id,
+            ));
+            let mut fill_voided = OrderFillVoided::new(
+                context.emitter.trader_id(),
+                strategy_id,
+                context.instrument_id,
+                client_order_id,
+                report.venue_order_id,
+                context.account_id,
+                correction_id,
+                allocation.trade_id,
+                allocation.voided_qty,
+                None,
+                OrderSide::from(context.order.side),
+                report.order_type,
+                allocation.last_px,
+                context.currency,
+                LiquiditySide::NoLiquiditySide,
+                None,
+                context.order.rc.as_deref().map(Ustr::from),
+                None,
+                UUID4::new(),
+                report.ts_last,
+                context.ts_init,
+                false,
+                false,
+            );
+            fill_voided.causation_id = causation_id;
+            causation_id = Some(fill_voided.event_id);
+            context
+                .emitter
+                .send_order_event(OrderEventAny::FillVoided(fill_voided));
+        }
+
+        true
+    }
+
+    fn emit_terminal_fill_void(
+        context: &UnmatchedOrderContext<'_>,
+        report: &OrderStatusReport,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        causation_id: Option<UUID4>,
+    ) -> bool {
+        if report.order_status != OrderStatus::Voided {
+            return true;
+        }
+        let order = context.order;
+        let Ok(voided_qty) = parse_betfair_quantity(order.sv.unwrap_or(Decimal::ZERO)) else {
+            log::warn!("Cannot parse voided quantity for bet_id={}", order.id);
+            return false;
+        };
+        let Ok(last_px) = parse_betfair_price(order.avp.unwrap_or(order.p)) else {
+            log::warn!("Cannot parse voided price for bet_id={}", order.id);
+            return false;
+        };
+        let mut voided = OrderFillVoided::new(
+            context.emitter.trader_id(),
+            strategy_id,
+            context.instrument_id,
+            client_order_id,
+            report.venue_order_id,
+            context.account_id,
+            Ustr::from(&format!("{}-sv", order.id)),
+            TradeId::new(format!("VOID-{}", order.id)),
+            voided_qty,
+            None,
+            OrderSide::from(order.side),
+            report.order_type,
+            last_px,
+            context.currency,
+            LiquiditySide::NoLiquiditySide,
+            None,
+            order.rc.as_deref().map(Ustr::from),
+            None,
+            UUID4::new(),
+            report.ts_last,
+            context.ts_init,
+            false,
+            false,
+        );
+        voided.causation_id = causation_id;
+        context
+            .emitter
+            .send_order_event(OrderEventAny::FillVoided(voided));
+        true
+    }
+
+    fn emit_untracked_order_reports(
+        context: &UnmatchedOrderContext<'_>,
+        report: OrderStatusReport,
+        resolved_client_order_id: Option<ClientOrderId>,
+        fill: Option<FillReport>,
+    ) {
+        // The fill must precede the cumulative status report to avoid an inferred duplicate.
+        if let Some(mut fill_report) = fill {
+            if resolved_client_order_id.is_some() {
+                fill_report.client_order_id = resolved_client_order_id;
+            }
+
+            log::debug!(
+                "Fill: bet_id={}, last_qty={}, last_px={}",
+                context.order.id,
+                fill_report.last_qty,
+                fill_report.last_px,
+            );
+            context.emitter.send_fill_report(fill_report);
+        }
+
+        context.emitter.send_order_status_report(report);
+    }
+}
+
+#[async_trait(?Send)]
+impl ExecutionClient for BetfairExecutionClient {
+    fn is_connected(&self) -> bool {
+        // Drain any OCMs the network handler buffered during reconnect
+        self.process_pending_resync();
+        self.core.is_connected()
+    }
+
+    fn client_id(&self) -> ClientId {
+        self.core.client_id
+    }
+
+    fn account_id(&self) -> AccountId {
+        self.core.account_id
+    }
+
+    fn venue(&self) -> Venue {
+        *BETFAIR_VENUE
+    }
+
+    fn oms_type(&self) -> OmsType {
+        self.core.oms_type
+    }
+
+    fn get_account(&self) -> Option<AccountAny> {
+        self.core.cache().account_owned(&self.core.account_id)
+    }
+
+    fn generate_account_state(
+        &self,
+        balances: Vec<AccountBalance>,
+        margins: Vec<MarginBalance>,
+        reported: bool,
+        ts_event: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.emitter
+            .emit_account_state(balances, margins, reported, ts_event);
+        Ok(())
+    }
+
+    fn start(&mut self) -> anyhow::Result<()> {
+        if self.core.is_started() {
+            return Ok(());
+        }
+
+        let sender = get_exec_event_sender();
+        self.emitter.set_sender(sender);
+        self.core.set_started();
+
+        log::info!(
+            "Started: client_id={}, account_id={}",
+            self.core.client_id,
+            self.core.account_id,
+        );
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
+        if self.core.is_stopped() {
+            return Ok(());
+        }
+
+        self.core.set_stopped();
+        self.core.set_disconnected();
+        self.abort_background_tasks();
+        self.abort_pending_tasks();
+        self.clear_resync_state();
+        log::info!("Stopped: client_id={}", self.core.client_id);
+        Ok(())
+    }
+
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        if self.core.is_connected() {
+            return Ok(());
+        }
+
+        register_betfair_custom_data();
+
+        self.http_client
+            .connect()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let funds: AccountFundsResponse = self
+            .http_client
+            .send_accounts(METHOD_GET_ACCOUNT_FUNDS, serde_json::json!({}))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let ts_init = self.clock.get_time_ns();
+        let account_state = parse_account_state(
+            &funds,
+            self.core.account_id,
+            self.currency,
+            ts_init,
+            ts_init,
+        )?;
+        self.emitter.send_account_state(account_state);
+
+        let session_token = self
+            .http_client
+            .session_token()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("No session token after login"))?;
+
+        // Sync OCM state from cached orders before stream connects
+        self.sync_ocm_state_from_cache();
+
+        let market_ids_filter = self
+            .config
+            .stream_market_ids_filter
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect::<ahash::AHashSet<String>>());
+
+        let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (account_refresh_tx, mut account_refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.account_refresh_tx = Some(account_refresh_tx.clone());
+
+        let handler = Self::create_ocm_handler(
+            self.emitter.clone(),
+            self.core.account_id,
+            self.currency,
+            Arc::clone(&self.ocm_state),
+            get_data_event_sender(),
+            market_ids_filter,
+            self.config.ignore_external_orders,
+            reconnect_tx,
+            Arc::clone(&self.pending_resync),
+            Arc::clone(&self.is_reconciling),
+            Arc::clone(&self.replay_buffer),
+            account_refresh_tx,
+        );
+
+        let stream_client = BetfairStreamClient::connect(
+            &self.credential,
+            session_token,
+            handler,
+            self.stream_config.clone(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let stream_client = Arc::new(stream_client);
+
+        stream_client
+            .subscribe_orders(None, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        self.stream_client = Some(stream_client);
+
+        // Spawn periodic keep-alive to prevent session expiry
+        let keep_alive_client = Arc::clone(&self.http_client);
+        let keep_alive_stream = Arc::clone(self.stream_client.as_ref().unwrap());
+        let keep_alive_app_key = self.credential.app_key().to_string();
+
+        self.keep_alive_handle = Some(get_runtime().spawn(async move {
+            const KEEP_ALIVE_INTERVAL_SECS: u64 = 36_000;
+            let interval = tokio::time::Duration::from_secs(KEEP_ALIVE_INTERVAL_SECS);
+            loop {
+                tokio::time::sleep(interval).await;
+
+                match keep_alive_client.keep_alive().await {
+                    Ok(()) => {}
+                    Err(ref e) if e.is_login_failed() => {
+                        log::warn!("Betfair execution session expired, attempting re-login: {e}");
+                        if let Err(e) = keep_alive_client.reconnect().await {
+                            log::warn!("Betfair execution re-login failed: {e}");
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("Betfair execution keep-alive failed (transient): {e}");
+                        continue;
+                    }
+                }
+
+                if let Some(token) = keep_alive_client.session_token().await {
+                    keep_alive_stream.update_auth(&keep_alive_app_key, token);
+                }
+                log::debug!("Betfair execution session keep-alive sent");
+            }
+        }));
+
+        let acct_client = Arc::clone(&self.http_client);
+        let acct_emitter = self.emitter.clone();
+        let acct_id = self.core.account_id;
+        let acct_currency = self.currency;
+        let acct_clock = self.clock;
+        let periodic_interval = (self.config.calculate_account_state
+            && self.config.request_account_state_secs > 0)
+            .then(|| tokio::time::Duration::from_secs(self.config.request_account_state_secs));
+
+        self.account_state_handle = Some(get_runtime().spawn(async move {
+            loop {
+                let should_refresh = if let Some(interval) = periodic_interval {
+                    tokio::select! {
+                        request = account_refresh_rx.recv() => request.is_some(),
+                        () = tokio::time::sleep(interval) => true,
+                    }
+                } else {
+                    account_refresh_rx.recv().await.is_some()
+                };
+
+                if !should_refresh {
+                    return;
+                }
+
+                while account_refresh_rx.try_recv().is_ok() {}
+
+                match acct_client
+                    .send_accounts::<AccountFundsResponse, _>(
+                        METHOD_GET_ACCOUNT_FUNDS,
+                        serde_json::json!({}),
+                    )
+                    .await
+                {
+                    Ok(funds) => {
+                        let ts_init = acct_clock.get_time_ns();
+
+                        match parse_account_state(&funds, acct_id, acct_currency, ts_init, ts_init)
+                        {
+                            Ok(state) => acct_emitter.send_account_state(state),
+                            Err(e) => log::warn!("Failed to parse account state: {e}"),
+                        }
+                    }
+                    Err(e) => log::warn!("Failed to fetch account state: {e}"),
+                }
+            }
+        }));
+
+        let reconnect_http = Arc::clone(&self.http_client);
+        let reconnect_stream = Arc::clone(self.stream_client.as_ref().unwrap());
+        let reconnect_emitter = self.emitter.clone();
+        let reconnect_app_key = self.credential.app_key().to_string();
+        let reconnect_clock = self.clock;
+        let reconnect_client_id = self.core.client_id;
+        let reconnect_acct_id = self.core.account_id;
+        let reconnect_currency = self.currency;
+        let reconnect_market_ids = self.reconcile_market_ids();
+        let reconnect_lookback_mins = self.config.stream_gap_recovery_lookback_mins;
+        let reconnect_ocm_state = Arc::clone(&self.ocm_state);
+        let reconnect_is_reconciling = Arc::clone(&self.is_reconciling);
+
+        self.reconnect_handle = Some(get_runtime().spawn(async move {
+            while reconnect_rx.recv().await.is_some() {
+                log::info!("Handling execution stream reconnection");
+
+                // Re-assert so a queued reconnect doesn't run with the halt cleared
+                // by the previous iteration.
+                reconnect_is_reconciling.store(true, Ordering::Release);
+
+                // Inner async block so early returns still hit the clear below.
+                let () = async {
+                    match reconnect_http.keep_alive().await {
+                        Ok(()) => {}
+                        Err(ref e) if e.is_login_failed() => {
+                            log::warn!("Session expired on reconnect, attempting re-login: {e}",);
+                            if let Err(e) = reconnect_http.reconnect().await {
+                                log::warn!("Re-login failed on reconnect: {e}");
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("Keep-alive failed on reconnect (transient): {e}");
+                            return;
+                        }
+                    }
+
+                    if let Some(token) = reconnect_http.session_token().await {
+                        reconnect_stream.update_auth(&reconnect_app_key, token);
+                    }
+
+                    match reconnect_http
+                        .send_accounts::<AccountFundsResponse, _>(
+                            METHOD_GET_ACCOUNT_FUNDS,
+                            serde_json::json!({}),
+                        )
+                        .await
+                    {
+                        Ok(funds) => {
+                            let ts_init = reconnect_clock.get_time_ns();
+
+                            match parse_account_state(
+                                &funds,
+                                reconnect_acct_id,
+                                reconnect_currency,
+                                ts_init,
+                                ts_init,
+                            ) {
+                                Ok(state) => reconnect_emitter.send_account_state(state),
+                                Err(e) => {
+                                    log::warn!("Failed to parse account state on reconnect: {e}");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to fetch account state on reconnect: {e}");
+                        }
+                    }
+
+                    match fetch_post_reconnect_mass_status(
+                        &reconnect_http,
+                        reconnect_client_id,
+                        reconnect_acct_id,
+                        reconnect_currency,
+                        reconnect_clock,
+                        reconnect_market_ids.clone(),
+                        reconnect_lookback_mins,
+                        &reconnect_ocm_state,
+                    )
+                    .await
+                    {
+                        Ok(mass_status) => {
+                            let order_count = mass_status.order_reports().len();
+                            let fill_count: usize = mass_status
+                                .fill_reports()
+                                .values()
+                                .map(|fills| fills.len())
+                                .sum();
+                            reconnect_emitter.send_execution_report(ExecutionReport::MassStatus(
+                                Box::new(mass_status),
+                            ));
+                            log::info!(
+                                "Post-reconnect reconciliation submitted: \
+                                 orders={order_count}, fills={fill_count}",
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("Post-reconnect reconciliation failed: {e}");
+                        }
+                    }
+                }
+                .await;
+
+                // Fail-open: a failed iteration must not deny submits indefinitely.
+                reconnect_is_reconciling.store(false, Ordering::Release);
+            }
+        }));
+
+        self.core.set_connected();
+
+        log::info!("Connected: client_id={}", self.core.client_id);
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        if self.core.is_disconnected() {
+            return Ok(());
+        }
+
+        self.abort_background_tasks();
+        self.abort_pending_tasks();
+
+        if let Some(client) = &self.stream_client {
+            client.close().await;
+        }
+
+        self.http_client.disconnect().await;
+        self.core.set_disconnected();
+        self.clear_resync_state();
+
+        log::info!("Disconnected: client_id={}", self.core.client_id);
+        Ok(())
+    }
+
+    fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let account_id = self.core.account_id;
+        let ocm_state = Arc::clone(&self.ocm_state);
+        let clock = self.clock;
+        let client_order_id = cmd.client_order_id;
+        let venue_order_id = cmd.venue_order_id;
+        let instrument_id = cmd.instrument_id;
+
+        self.spawn_task("query_order", async move {
+            let mut candidates: Vec<CurrentOrderSummary> = Vec::new();
+            let mut seen_bet_ids: AHashSet<String> = AHashSet::new();
+
+            // Customer_order_ref lookup: Betfair reuses the ref across a
+            // replace (old bet cancelled + new bet live), so this returns the
+            // live replacement even when the cached bet_id is stale.
+            let rfo = make_customer_order_ref(client_order_id.as_str());
+            let rfo_params = list_current_orders_filter_ref(rfo.clone());
+            match list_current_orders_with_retry(&http_client, &rfo_params).await {
+                Ok(r) => extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders),
+                Err(e) => log::warn!("Betfair query_order ref lookup failed: {e}"),
+            }
+
+            if candidates.is_empty() {
+                let rfo_legacy = make_customer_order_ref_legacy(client_order_id.as_str());
+                if rfo_legacy != rfo {
+                    let legacy_params = list_current_orders_filter_ref(rfo_legacy);
+                    match list_current_orders_with_retry(&http_client, &legacy_params).await {
+                        Ok(r) => {
+                            extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders);
+                        }
+                        Err(e) => log::warn!("Betfair query_order legacy lookup failed: {e}"),
+                    }
+                }
+            }
+
+            // Always also query by bet_id when known. This rescues
+            // pre-existing orders without a recognizable ref and orders whose
+            // ref-based results came back as foreign-market collisions only.
+            if let Some(ref bet_id) = venue_order_id {
+                let params = list_current_orders_filter_bet_id(bet_id.to_string());
+                match list_current_orders_with_retry(&http_client, &params).await {
+                    Ok(r) => extend_unique(&mut candidates, &mut seen_bet_ids, r.current_orders),
+                    Err(e) => log::warn!("Betfair query_order bet_id lookup failed: {e}"),
+                }
+            }
+
+            if candidates.is_empty() {
+                log::warn!(
+                    "Betfair query_order found no order for client_order_id={client_order_id}, venue_order_id={venue_order_id:?}",
+                );
+                return Ok(());
+            }
+
+            let Some(order) = select_order_for_query(
+                &candidates,
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+            ) else {
+                return Ok(());
+            };
+
+            let ts_init = clock.get_time_ns();
+            let mut report = match parse_current_order_report(order, account_id, ts_init) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("Failed to parse order report for {}: {e}", order.bet_id);
+                    return Ok(());
+                }
+            };
+
+            if report.client_order_id.is_none()
+                && let Some(rfo) = order.customer_order_ref.as_deref()
+                && let Ok(state) = ocm_state.lock()
+                && let Some(full_id) = state.resolve_client_order_id(Some(rfo))
+            {
+                report.client_order_id = Some(full_id);
+            }
+
+            if report.client_order_id.is_none() {
+                report.client_order_id = Some(client_order_id);
+            }
+
+            emitter.send_order_status_report(report);
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    async fn generate_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.process_pending_resync();
+
+        log::info!("Generating ExecutionMassStatus (lookback_mins={lookback_mins:?})");
+
+        let ts_now = self.clock.get_time_ns();
+        let start = lookback_mins.map(|mins| {
+            let lookback_ns = mins
+                .saturating_mul(60)
+                .saturating_mul(NANOSECONDS_IN_SECOND);
+            UnixNanos::from(ts_now.as_u64().saturating_sub(lookback_ns))
+        });
+
+        let order_cmd = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(ts_now)
+            .open_only(false)
+            .start(start)
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let fill_cmd = GenerateFillReportsBuilder::default()
+            .ts_init(ts_now)
+            .start(start)
+            .build()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let (order_reports, fill_reports) = tokio::try_join!(
+            self.generate_order_status_reports(&order_cmd),
+            self.generate_fill_reports(fill_cmd),
+        )?;
+
+        log::info!("Received {} OrderStatusReports", order_reports.len());
+        log::info!("Received {} FillReports", fill_reports.len());
+
+        let mut mass_status = ExecutionMassStatus::new(
+            self.core.client_id,
+            self.core.account_id,
+            *BETFAIR_VENUE,
+            ts_now,
+            None,
+        );
+
+        mass_status.add_order_reports(order_reports);
+        mass_status.add_fill_reports(fill_reports);
+
+        Ok(Some(mass_status))
+    }
+
+    async fn generate_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.process_pending_resync();
+
+        let reports = fetch_order_status_reports_via_http(
+            &self.http_client,
+            self.core.account_id,
+            self.clock.get_time_ns(),
+            self.reconcile_market_ids(),
+            cmd.open_only,
+            &self.ocm_state,
+        )
+        .await?;
+
+        log::debug!("Generated {} order status reports", reports.len());
+        Ok(reports)
+    }
+
+    async fn generate_fill_reports(
+        &self,
+        cmd: GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        self.process_pending_resync();
+
+        let date_range = match (cmd.start, cmd.end) {
+            (Some(start), Some(end)) => Some(TimeRange {
+                from: Some(start.to_rfc3339()),
+                to: Some(end.to_rfc3339()),
+            }),
+            (Some(start), None) => Some(TimeRange {
+                from: Some(start.to_rfc3339()),
+                to: None,
+            }),
+            (None, Some(end)) => Some(TimeRange {
+                from: None,
+                to: Some(end.to_rfc3339()),
+            }),
+            (None, None) => None,
+        };
+
+        let reports = fetch_fill_reports_via_http(
+            &self.http_client,
+            self.core.account_id,
+            self.currency,
+            self.clock.get_time_ns(),
+            self.reconcile_market_ids(),
+            date_range,
+            &self.ocm_state,
+        )
+        .await?;
+
+        log::debug!("Generated {} fill reports", reports.len());
+        Ok(reports)
+    }
+
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let order = self.core.get_order(&cmd.client_order_id)?;
+
+        if self.is_reconciling.load(Ordering::Acquire) {
+            log::warn!(
+                "Halting submit for {} during post-reconnect reconciliation",
+                order.client_order_id(),
+            );
+            self.emitter
+                .emit_order_denied(&order, &OrderDeniedReason::StreamReconciling.to_string());
+            return Ok(());
+        }
+
+        if order.is_closed() {
+            log::warn!("Cannot submit closed order {}", order.client_order_id());
+            return Ok(());
+        }
+
+        if let Ok(mut state) = self.ocm_state.lock() {
+            state.register_customer_order_ref(order.client_order_id());
+            state.register_order_identity(order.client_order_id(), order.strategy_id());
+        }
+
+        let instrument_id = order.instrument_id();
+        let market_id = extract_market_id(&instrument_id)?;
+        let (selection_id, handicap) = extract_selection_id(&instrument_id)?;
+
+        let side = BetfairSide::from(order.order_side());
+        let size = order.quantity().as_decimal();
+        let handicap_opt = if handicap == Decimal::ZERO {
+            None
+        } else {
+            Some(handicap)
+        };
+        let customer_order_ref = Some(make_customer_order_ref(order.client_order_id().as_str()));
+
+        let instruction = match order.order_type() {
+            OrderType::Limit => {
+                let price = order
+                    .price()
+                    .ok_or_else(|| anyhow::anyhow!("Limit order missing price"))?
+                    .as_decimal();
+
+                // BSP LimitOnClose: participates in starting price calculation
+                // with a price limit, using liability instead of size
+                if matches!(
+                    order.time_in_force(),
+                    TimeInForce::AtTheClose | TimeInForce::AtTheOpen
+                ) {
+                    PlaceInstruction {
+                        order_type: BetfairOrderType::LimitOnClose,
+                        selection_id,
+                        handicap: handicap_opt,
+                        side,
+                        limit_order: None,
+                        limit_on_close_order: Some(LimitOnCloseOrder {
+                            liability: size,
+                            price,
+                        }),
+                        market_on_close_order: None,
+                        customer_order_ref,
+                    }
+                } else {
+                    let (persistence_type, time_in_force, min_fill_size) =
+                        match order.time_in_force() {
+                            TimeInForce::Ioc => (
+                                None,
+                                Some(BetfairTimeInForce::FillOrKill),
+                                Some(Decimal::ZERO),
+                            ),
+                            TimeInForce::Fok => (None, Some(BetfairTimeInForce::FillOrKill), None),
+                            TimeInForce::Gtc => (Some(PersistenceType::Persist), None, None),
+                            _ => (Some(PersistenceType::Lapse), None, None),
+                        };
+
+                    PlaceInstruction {
+                        order_type: BetfairOrderType::Limit,
+                        selection_id,
+                        handicap: handicap_opt,
+                        side,
+                        limit_order: Some(LimitOrder {
+                            size,
+                            price,
+                            persistence_type,
+                            time_in_force,
+                            min_fill_size,
+                            bet_target_type: None,
+                            bet_target_size: None,
+                        }),
+                        limit_on_close_order: None,
+                        market_on_close_order: None,
+                        customer_order_ref,
+                    }
+                }
+            }
+            OrderType::Market => {
+                if order.time_in_force() != TimeInForce::AtTheClose {
+                    anyhow::bail!(
+                        "Market orders on Betfair are only supported with AtTheClose \
+                         time in force (BSP MarketOnClose)"
+                    );
+                }
+                PlaceInstruction {
+                    order_type: BetfairOrderType::MarketOnClose,
+                    selection_id,
+                    handicap: handicap_opt,
+                    side,
+                    limit_order: None,
+                    limit_on_close_order: None,
+                    market_on_close_order: Some(MarketOnCloseOrder { liability: size }),
+                    customer_order_ref,
+                }
+            }
+            other => {
+                anyhow::bail!("Unsupported order type for Betfair: {other:?}");
+            }
+        };
+
+        let market_version = self.get_market_version(&instrument_id);
+
+        let params = PlaceOrdersParams {
+            market_id,
+            instructions: vec![instruction],
+            customer_ref: None,
+            market_version,
+            customer_strategy_ref: None,
+        };
+
+        let client_order_id = order.client_order_id();
+        let strategy_id = order.strategy_id();
+
+        log::debug!("OrderSubmitted client_order_id={client_order_id}");
+        self.emitter.emit_order_submitted(&order);
+
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let ocm_state = Arc::clone(&self.ocm_state);
+
+        self.spawn_task("submit-order", async move {
+            let report: PlaceExecutionReport = match http_client
+                .send_betting_order(METHOD_PLACE_ORDERS, &params)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // Transport errors (502, timeout, network reset) may mean the
+                    // order was placed but the response was lost. Do not reject
+                    // because the OCM stream will reconcile via customerOrderRef.
+                    if e.is_order_placement_ambiguous() {
+                        log::warn!(
+                            "Ambiguous submit response for {client_order_id}: {e}. \
+                             Order may be live, awaiting OCM reconciliation",
+                        );
+                        return Ok(());
+                    }
+
+                    let reason = format!("submit-order error: {e}");
+                    if should_emit_http_reject(&ocm_state, &client_order_id, &reason) {
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            &reason,
+                            ts_event,
+                            false,
+                        );
+                    }
+                    return Ok(());
+                }
+            };
+
+            if report.status == ExecutionReportStatus::Timeout {
+                log::warn!(
+                    "Betfair Timeout for {client_order_id}. \
+                     Order may be live, awaiting OCM reconciliation",
+                );
+                return Ok(());
+            }
+
+            if let Some(instruction_reports) = &report.instruction_reports {
+                if let Some(ir) = instruction_reports.first() {
+                    if ir.status == InstructionReportStatus::Failure {
+                        let reason = format_place_instruction_reason(ir, &report);
+                        if should_emit_http_reject(&ocm_state, &client_order_id, &reason) {
+                            let ts_event = clock.get_time_ns();
+                            emitter.emit_order_rejected_event(
+                                strategy_id,
+                                instrument_id,
+                                client_order_id,
+                                &reason,
+                                ts_event,
+                                false,
+                            );
+                        }
+                        return Ok(());
+                    }
+
+                    if let Some(bet_id) = &ir.bet_id {
+                        let venue_order_id = VenueOrderId::from(bet_id.as_str());
+                        let ts_event = clock.get_time_ns();
+
+                        emit_http_accept_if_claimed(&ocm_state, &client_order_id, || {
+                            emitter.emit_order_accepted(&order, venue_order_id, ts_event);
+                        });
+                    }
+                } else if report.status == ExecutionReportStatus::Failure
+                    || report.status == ExecutionReportStatus::ProcessedWithErrors
+                {
+                    let reason = format_betfair_reason(
+                        report.error_message.as_deref(),
+                        report.error_code,
+                        None,
+                        "unknown error",
+                    );
+
+                    if should_emit_http_reject(&ocm_state, &client_order_id, &reason) {
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            &reason,
+                            ts_event,
+                            false,
+                        );
+                    }
+                }
+            } else if report.status == ExecutionReportStatus::Failure
+                || report.status == ExecutionReportStatus::ProcessedWithErrors
+            {
+                let reason = format_betfair_reason(
+                    report.error_message.as_deref(),
+                    report.error_code,
+                    None,
+                    "unknown error",
+                );
+
+                if should_emit_http_reject(&ocm_state, &client_order_id, &reason) {
+                    let ts_event = clock.get_time_ns();
+                    emitter.emit_order_rejected_event(
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        &reason,
+                        ts_event,
+                        false,
+                    );
+                }
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let instrument_id = cmd.instrument_id;
+        let venue_order_id = match cmd.venue_order_id {
+            Some(venue_order_id) => venue_order_id,
+            None => {
+                log::warn!(
+                    "Cannot cancel order {}: no venue_order_id",
+                    cmd.client_order_id
+                );
+                return Ok(());
+            }
+        };
+        let market_id = match extract_market_id(&instrument_id) {
+            Ok(market_id) => market_id,
+            Err(e) => {
+                log::warn!("Cannot cancel order {}: {e}", cmd.client_order_id);
+                return Ok(());
+            }
+        };
+        let bet_id: BetId = venue_order_id.to_string();
+
+        let params = CancelOrdersParams {
+            market_id: Some(market_id),
+            instructions: Some(vec![CancelInstruction {
+                bet_id,
+                size_reduction: None,
+            }]),
+            customer_ref: None,
+        };
+
+        let client_order_id = cmd.client_order_id;
+        let strategy_id = cmd.strategy_id;
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+
+        self.spawn_task("cancel-order", async move {
+            let result: Result<CancelExecutionReport, _> = http_client
+                .send_betting_order(METHOD_CANCEL_ORDERS, &params)
+                .await;
+
+            let report = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(
+                        "Cancel request failed for {client_order_id}, awaiting OCM reconciliation: {e}",
+                    );
+                    return Ok(());
+                }
+            };
+
+            if report.status == ExecutionReportStatus::Timeout {
+                log::warn!(
+                    "Betfair Timeout for cancel {client_order_id}. \
+                     Cancel may be delayed (in-play), awaiting OCM reconciliation",
+                );
+                return Ok(());
+            }
+
+            if let Some(instruction_reports) = &report.instruction_reports
+                && !instruction_reports.is_empty()
+            {
+                for ir in instruction_reports {
+                    match ir.status {
+                        InstructionReportStatus::Success => {}
+                        InstructionReportStatus::Timeout => {
+                            log::warn!(
+                                "Cancel instruction timeout for {client_order_id}",
+                            );
+                        }
+                        InstructionReportStatus::Failure => {
+                            if ir.error_code
+                                == Some(InstructionReportErrorCode::BetTakenOrLapsed)
+                            {
+                                log::debug!(
+                                    "Cancel {client_order_id}: BetTakenOrLapsed, treating as success",
+                                );
+                                continue;
+                            }
+
+                            let reason = format_cancel_instruction_reason(
+                                ir.error_message.as_deref(),
+                                ir.error_code,
+                                report.error_message.as_deref(),
+                                report.error_code,
+                            );
+                            let ts_event = clock.get_time_ns();
+                            emitter.emit_order_cancel_rejected_event(
+                                strategy_id,
+                                instrument_id,
+                                client_order_id,
+                                Some(venue_order_id),
+                                &reason,
+                                ts_event,
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            } else if report.status != ExecutionReportStatus::Success {
+                let reason = format_betfair_reason(
+                    report.error_message.as_deref(),
+                    report.error_code,
+                    None,
+                    "unknown error",
+                );
+                log::warn!(
+                    "Cancel {client_order_id} failed without per-order result, awaiting OCM reconciliation: {reason}",
+                );
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let instrument_id = cmd.instrument_id;
+        let market_id = extract_market_id(&instrument_id)?;
+
+        let venue_order_id = cmd
+            .venue_order_id
+            .ok_or_else(|| anyhow::anyhow!("Cannot modify order without venue_order_id"))?;
+        let bet_id: BetId = venue_order_id.to_string();
+
+        // Compare against existing order to determine actual changes
+        let existing_order = self.core.get_order(&cmd.client_order_id);
+        let has_price_change = match (&cmd.price, &existing_order) {
+            (Some(new_price), Ok(order)) => order.price() != Some(*new_price),
+            (Some(_), Err(_)) => true,
+            (None, _) => false,
+        };
+        let has_quantity_change = match (&cmd.quantity, &existing_order) {
+            (Some(new_qty), Ok(order)) => order.quantity() != *new_qty,
+            (Some(_), Err(_)) => true,
+            (None, _) => false,
+        };
+
+        // Betfair does not support atomic price+quantity modification
+        if has_price_change && has_quantity_change {
+            let ts_event = self.clock.get_time_ns();
+            self.emitter.emit_order_modify_rejected_event(
+                cmd.strategy_id,
+                instrument_id,
+                cmd.client_order_id,
+                Some(venue_order_id),
+                "cannot modify price and quantity simultaneously on Betfair",
+                ts_event,
+            );
+            return Ok(());
+        }
+
+        let client_order_id = cmd.client_order_id;
+        let strategy_id = cmd.strategy_id;
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+
+        if has_price_change {
+            let new_price = cmd.price.unwrap().as_decimal();
+            let old_bet_id = bet_id.clone();
+            let update_price = cmd.price;
+            let update_qty = existing_order.as_ref().ok().map(|order| order.quantity());
+
+            // Track pending replace so the OCM handler suppresses the
+            // cancel event for the old bet that Betfair emits as part
+            // of the replace operation.
+            if let Ok(mut state) = self.ocm_state.lock() {
+                state
+                    .pending_update_keys
+                    .insert((client_order_id, old_bet_id.clone()));
+            }
+
+            let market_version = self.get_market_version(&instrument_id);
+
+            let params = ReplaceOrdersParams {
+                market_id,
+                instructions: vec![ReplaceInstruction { bet_id, new_price }],
+                customer_ref: None,
+                market_version,
+            };
+
+            let ocm_state = Arc::clone(&self.ocm_state);
+
+            self.spawn_task("modify-order-price", async move {
+                let result: Result<ReplaceExecutionReport, _> = http_client
+                    .send_betting_order(METHOD_REPLACE_ORDERS, &params)
+                    .await;
+
+                match result {
+                    Ok(report) if report.status == ExecutionReportStatus::Success => {
+                        if let Ok(mut state) = ocm_state.lock() {
+                            state
+                                .pending_update_keys
+                                .remove(&(client_order_id, old_bet_id.clone()));
+                            state.replaced_venue_order_ids.insert(old_bet_id);
+                        }
+
+                        // Emit OrderUpdated from the replace confirmation, promoting the order
+                        // to the new bet; the new bet's resting OCM then emits nothing for a
+                        // tracked order.
+                        if let (Some(new_bet_id), Some(quantity)) = (
+                            report
+                                .instruction_reports
+                                .as_ref()
+                                .and_then(|reports| reports.first())
+                                .and_then(|ir| ir.place_instruction_report.as_ref())
+                                .and_then(|pir| pir.bet_id.clone()),
+                            update_qty,
+                        ) {
+                            let ts_event = clock.get_time_ns();
+                            let updated = OrderUpdated::new(
+                                emitter.trader_id(),
+                                strategy_id,
+                                instrument_id,
+                                client_order_id,
+                                quantity,
+                                UUID4::new(),
+                                ts_event,
+                                ts_event,
+                                false,
+                                Some(VenueOrderId::from(new_bet_id.as_str())),
+                                Some(emitter.account_id()),
+                                update_price,
+                                None,
+                                None,
+                                false,
+                            );
+                            emitter.send_order_event(OrderEventAny::Updated(updated));
+                        }
+                    }
+                    Ok(report) if report.status == ExecutionReportStatus::Timeout => {
+                        log::warn!(
+                            "Betfair Timeout for modify {client_order_id}. \
+                             Replace may be pending, awaiting reconciliation",
+                        );
+                    }
+                    Ok(report) => {
+                        if let Ok(mut state) = ocm_state.lock() {
+                            state
+                                .pending_update_keys
+                                .remove(&(client_order_id, old_bet_id));
+                        }
+
+                        if let Some(instruction_reports) = &report.instruction_reports
+                            && !instruction_reports.is_empty()
+                        {
+                            for ir in instruction_reports {
+                                match ir.status {
+                                    InstructionReportStatus::Success => {}
+                                    InstructionReportStatus::Timeout => {
+                                        log::warn!(
+                                            "Replace instruction timeout for {client_order_id}",
+                                        );
+                                    }
+                                    InstructionReportStatus::Failure => {
+                                        let reason = format_replace_instruction_reason(ir, &report);
+                                        let ts_event = clock.get_time_ns();
+                                        emitter.emit_order_modify_rejected_event(
+                                            strategy_id,
+                                            instrument_id,
+                                            client_order_id,
+                                            Some(venue_order_id),
+                                            &reason,
+                                            ts_event,
+                                        );
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+
+                        let reason = format_betfair_reason(
+                            report.error_message.as_deref(),
+                            report.error_code,
+                            None,
+                            "unknown error",
+                        );
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_modify_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            Some(venue_order_id),
+                            &reason,
+                            ts_event,
+                        );
+                    }
+                    Err(e) => {
+                        if let Ok(mut state) = ocm_state.lock() {
+                            state
+                                .pending_update_keys
+                                .remove(&(client_order_id, old_bet_id));
+                        }
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_modify_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            Some(venue_order_id),
+                            &format!("modify-order error: {e}"),
+                            ts_event,
+                        );
+                    }
+                }
+
+                Ok(())
+            });
+        } else if has_quantity_change {
+            // Quantity reduction via partial cancel
+            let order = self.core.get_order(&client_order_id)?;
+            let existing_qty = order.quantity().as_decimal();
+            let new_qty = cmd.quantity.unwrap().as_decimal();
+            let new_quantity = cmd.quantity.unwrap();
+
+            if new_qty >= existing_qty {
+                let ts_event = self.clock.get_time_ns();
+                self.emitter.emit_order_modify_rejected_event(
+                    strategy_id,
+                    instrument_id,
+                    client_order_id,
+                    Some(venue_order_id),
+                    "can only reduce quantity on Betfair",
+                    ts_event,
+                );
+                return Ok(());
+            }
+
+            let size_reduction = existing_qty - new_qty;
+            let params = CancelOrdersParams {
+                market_id: Some(market_id),
+                instructions: Some(vec![CancelInstruction {
+                    bet_id,
+                    size_reduction: Some(size_reduction),
+                }]),
+                customer_ref: None,
+            };
+
+            self.spawn_task("modify-order-quantity", async move {
+                let result: Result<CancelExecutionReport, _> = http_client
+                    .send_betting_order(METHOD_CANCEL_ORDERS, &params)
+                    .await;
+
+                match result {
+                    Ok(report) if report.status != ExecutionReportStatus::Success => {
+                        let reason = format_betfair_reason(
+                            report.error_message.as_deref(),
+                            report.error_code,
+                            None,
+                            "unknown error",
+                        );
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_modify_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            Some(venue_order_id),
+                            &reason,
+                            ts_event,
+                        );
+                    }
+                    Err(e) => {
+                        let ts_event = clock.get_time_ns();
+                        emitter.emit_order_modify_rejected_event(
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            Some(venue_order_id),
+                            &format!("modify-order error: {e}"),
+                            ts_event,
+                        );
+                    }
+                    Ok(report) => {
+                        // Derive remaining quantity from the actual `size_cancelled`, not the
+                        // requested target: a fill racing the reduction cancels less than
+                        // requested, so the target would drop that fill as an overfill.
+                        let updated_quantity = report
+                            .instruction_reports
+                            .as_ref()
+                            .and_then(|reports| reports.first())
+                            .and_then(|ir| ir.size_cancelled)
+                            .and_then(|cancelled| {
+                                parse_betfair_quantity(existing_qty - cancelled).ok()
+                            })
+                            .unwrap_or(new_quantity);
+                        let ts_event = clock.get_time_ns();
+                        let updated = OrderUpdated::new(
+                            emitter.trader_id(),
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            updated_quantity,
+                            UUID4::new(),
+                            ts_event,
+                            ts_event,
+                            false,
+                            Some(venue_order_id),
+                            Some(emitter.account_id()),
+                            None,
+                            None,
+                            None,
+                            false,
+                        );
+                        emitter.send_order_event(OrderEventAny::Updated(updated));
+                    }
+                }
+
+                Ok(())
+            });
+        } else {
+            let ts_event = self.clock.get_time_ns();
+            self.emitter.emit_order_modify_rejected_event(
+                strategy_id,
+                instrument_id,
+                client_order_id,
+                Some(venue_order_id),
+                "no effective change in price or quantity",
+                ts_event,
+            );
+        }
+
+        Ok(())
+    }
+
+    fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let instrument_id = cmd.instrument_id;
+        let market_id = match extract_market_id(&instrument_id) {
+            Ok(market_id) => market_id,
+            Err(e) => {
+                log::warn!("Cannot cancel all orders for {instrument_id}: {e}");
+                return Ok(());
+            }
+        };
+
+        let params = CancelOrdersParams {
+            market_id: Some(market_id),
+            instructions: None,
+            customer_ref: None,
+        };
+
+        let http_client = Arc::clone(&self.http_client);
+
+        self.spawn_task("cancel-all-orders", async move {
+            let result = http_client
+                .send_betting_order::<serde_json::Value, _>(METHOD_CANCEL_ORDERS, &params)
+                .await;
+
+            if let Err(e) = result {
+                log::warn!("Failed to cancel all orders: {e}");
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        let instrument_id = cmd.instrument_id;
+        let market_id = match extract_market_id(&instrument_id) {
+            Ok(market_id) => market_id,
+            Err(e) => {
+                log::warn!("Cannot batch cancel orders for {instrument_id}: {e}");
+                return Ok(());
+            }
+        };
+
+        let mut instructions = Vec::new();
+        let mut valid_cancels = Vec::new();
+
+        for cancel in &cmd.cancels {
+            match cancel.venue_order_id {
+                Some(venue_order_id) => {
+                    let bet_id: BetId = venue_order_id.to_string();
+                    instructions.push(CancelInstruction {
+                        bet_id,
+                        size_reduction: None,
+                    });
+                    valid_cancels.push(cancel);
+                }
+                None => {
+                    log::warn!(
+                        "Cannot batch cancel order {}: no venue_order_id",
+                        cancel.client_order_id,
+                    );
+                }
+            }
+        }
+
+        if valid_cancels.is_empty() {
+            return Ok(());
+        }
+
+        let params = CancelOrdersParams {
+            market_id: Some(market_id),
+            instructions: Some(instructions),
+            customer_ref: None,
+        };
+
+        let cancel_data: Vec<_> = valid_cancels
+            .iter()
+            .map(|c| {
+                (
+                    c.strategy_id,
+                    c.instrument_id,
+                    c.client_order_id,
+                    c.venue_order_id,
+                )
+            })
+            .collect();
+
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+
+        self.spawn_task("batch-cancel-orders", async move {
+            let report: CancelExecutionReport = match http_client
+                .send_betting_order(METHOD_CANCEL_ORDERS, &params)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(
+                        "Batch cancel request failed for {} orders, awaiting OCM reconciliation: {e}",
+                        cancel_data.len(),
+                    );
+                    return Ok(());
+                }
+            };
+
+            if report.status == ExecutionReportStatus::Timeout {
+                log::warn!(
+                    "Batch cancel request timed out for {} orders, awaiting OCM reconciliation",
+                    cancel_data.len(),
+                );
+                return Ok(());
+            }
+
+            if report.status == ExecutionReportStatus::Failure
+                || report.status == ExecutionReportStatus::ProcessedWithErrors
+            {
+                let reason = format_betfair_reason(
+                    report.error_message.as_deref(),
+                    report.error_code,
+                    None,
+                    "unknown error",
+                );
+
+                if report
+                    .instruction_reports
+                    .as_ref()
+                    .is_none_or(Vec::is_empty)
+                {
+                    log::warn!(
+                        "Batch cancel failed for {} orders without per-order results, awaiting OCM reconciliation: {reason}",
+                        cancel_data.len(),
+                    );
+                    return Ok(());
+                }
+            }
+
+            if let Some(instruction_reports) = &report.instruction_reports {
+                for (ir, (strategy_id, instr_id, client_oid, venue_oid)) in
+                    instruction_reports.iter().zip(cancel_data.iter())
+                {
+                    match ir.status {
+                        InstructionReportStatus::Success => {}
+                        InstructionReportStatus::Timeout => {
+                            log::warn!(
+                                "Cancel timeout for {client_oid}: leaving order state unchanged",
+                            );
+                        }
+                        InstructionReportStatus::Failure => {
+                            // BetTakenOrLapsed means the bet already completed, treat as success
+                            if ir.error_code == Some(InstructionReportErrorCode::BetTakenOrLapsed) {
+                                continue;
+                            }
+
+                            let reason = format_cancel_instruction_reason(
+                                ir.error_message.as_deref(),
+                                ir.error_code,
+                                report.error_message.as_deref(),
+                                report.error_code,
+                            );
+                            let ts_event = clock.get_time_ns();
+                            emitter.emit_order_cancel_rejected_event(
+                                *strategy_id,
+                                *instr_id,
+                                *client_oid,
+                                *venue_oid,
+                                &reason,
+                                ts_event,
+                            );
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        self.process_pending_resync();
+
+        if self.is_reconciling.load(Ordering::Acquire) {
+            log::warn!(
+                "Halting submit_order_list ({} orders) during post-reconnect reconciliation",
+                cmd.order_list.client_order_ids.len(),
+            );
+
+            let denied = OrderDeniedReason::StreamReconciling.to_string();
+
+            for client_order_id in &cmd.order_list.client_order_ids {
+                if let Ok(order) = self.core.get_order(client_order_id) {
+                    self.emitter.emit_order_denied(&order, &denied);
+                }
+            }
+            return Ok(());
+        }
+
+        let instrument_id = cmd.instrument_id;
+        let market_id = extract_market_id(&instrument_id)?;
+        let (selection_id, handicap) = extract_selection_id(&instrument_id)?;
+
+        let handicap_opt = if handicap == Decimal::ZERO {
+            None
+        } else {
+            Some(handicap)
+        };
+
+        let mut instructions = Vec::new();
+        let mut order_snapshots = Vec::new();
+
+        for client_order_id in &cmd.order_list.client_order_ids {
+            let order = self.core.get_order(client_order_id)?;
+
+            if order.is_closed() {
+                log::warn!("Skipping closed order {client_order_id}");
+                continue;
+            }
+
+            if let Ok(mut state) = self.ocm_state.lock() {
+                state.register_customer_order_ref(order.client_order_id());
+                state.register_order_identity(order.client_order_id(), order.strategy_id());
+            }
+
+            let side = BetfairSide::from(order.order_side());
+            let size = order.quantity().as_decimal();
+            let customer_order_ref =
+                Some(make_customer_order_ref(order.client_order_id().as_str()));
+
+            let instruction = match order.order_type() {
+                OrderType::Limit => {
+                    let price = order
+                        .price()
+                        .ok_or_else(|| anyhow::anyhow!("Limit order missing price"))?
+                        .as_decimal();
+
+                    if matches!(
+                        order.time_in_force(),
+                        TimeInForce::AtTheClose | TimeInForce::AtTheOpen
+                    ) {
+                        PlaceInstruction {
+                            order_type: BetfairOrderType::LimitOnClose,
+                            selection_id,
+                            handicap: handicap_opt,
+                            side,
+                            limit_order: None,
+                            limit_on_close_order: Some(LimitOnCloseOrder {
+                                liability: size,
+                                price,
+                            }),
+                            market_on_close_order: None,
+                            customer_order_ref,
+                        }
+                    } else {
+                        let (persistence_type, time_in_force, min_fill_size) = match order
+                            .time_in_force()
+                        {
+                            TimeInForce::Ioc => (
+                                None,
+                                Some(BetfairTimeInForce::FillOrKill),
+                                Some(Decimal::ZERO),
+                            ),
+                            TimeInForce::Fok => (None, Some(BetfairTimeInForce::FillOrKill), None),
+                            TimeInForce::Gtc => (Some(PersistenceType::Persist), None, None),
+                            _ => (Some(PersistenceType::Lapse), None, None),
+                        };
+
+                        PlaceInstruction {
+                            order_type: BetfairOrderType::Limit,
+                            selection_id,
+                            handicap: handicap_opt,
+                            side,
+                            limit_order: Some(LimitOrder {
+                                size,
+                                price,
+                                persistence_type,
+                                time_in_force,
+                                min_fill_size,
+                                bet_target_type: None,
+                                bet_target_size: None,
+                            }),
+                            limit_on_close_order: None,
+                            market_on_close_order: None,
+                            customer_order_ref,
+                        }
+                    }
+                }
+                OrderType::Market => {
+                    if order.time_in_force() != TimeInForce::AtTheClose {
+                        anyhow::bail!(
+                            "Market orders on Betfair are only supported with AtTheClose \
+                             time in force (BSP MarketOnClose)"
+                        );
+                    }
+                    PlaceInstruction {
+                        order_type: BetfairOrderType::MarketOnClose,
+                        selection_id,
+                        handicap: handicap_opt,
+                        side,
+                        limit_order: None,
+                        limit_on_close_order: None,
+                        market_on_close_order: Some(MarketOnCloseOrder { liability: size }),
+                        customer_order_ref,
+                    }
+                }
+                other => {
+                    anyhow::bail!("Unsupported order type for Betfair: {other:?}");
+                }
+            };
+
+            instructions.push(instruction);
+            order_snapshots.push((order.client_order_id(), order.strategy_id(), order.clone()));
+        }
+
+        if instructions.is_empty() {
+            return Ok(());
+        }
+
+        let market_version = self.get_market_version(&instrument_id);
+
+        let params = PlaceOrdersParams {
+            market_id,
+            instructions,
+            customer_ref: None,
+            market_version,
+            customer_strategy_ref: None,
+        };
+
+        for (_, _, order) in &order_snapshots {
+            log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
+            self.emitter.emit_order_submitted(order);
+        }
+
+        let http_client = Arc::clone(&self.http_client);
+        let emitter = self.emitter.clone();
+        let clock = self.clock;
+        let ocm_state = Arc::clone(&self.ocm_state);
+
+        self.spawn_task("submit-order-list", async move {
+            let report: PlaceExecutionReport = match http_client
+                .send_betting_order(METHOD_PLACE_ORDERS, &params)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if e.is_order_placement_ambiguous() {
+                        log::warn!(
+                            "Ambiguous submit response for order list: {e}. \
+                             Orders may be live, awaiting OCM reconciliation",
+                        );
+                        return Ok(());
+                    }
+
+                    let ts_event = clock.get_time_ns();
+                    let reason = format!("submit-order-list error: {e}");
+
+                    for (client_oid, strategy_id, _) in &order_snapshots {
+                        if should_emit_http_reject(&ocm_state, client_oid, &reason) {
+                            emitter.emit_order_rejected_event(
+                                *strategy_id,
+                                instrument_id,
+                                *client_oid,
+                                &reason,
+                                ts_event,
+                                false,
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+            };
+
+            if report.status == ExecutionReportStatus::Failure {
+                let reason = format_betfair_reason(
+                    report.error_message.as_deref(),
+                    report.error_code,
+                    None,
+                    "unknown error",
+                );
+
+                if report.instruction_reports.is_none() {
+                    let ts_event = clock.get_time_ns();
+
+                    for (client_oid, strategy_id, _) in &order_snapshots {
+                        if should_emit_http_reject(&ocm_state, client_oid, &reason) {
+                            emitter.emit_order_rejected_event(
+                                *strategy_id,
+                                instrument_id,
+                                *client_oid,
+                                &reason,
+                                ts_event,
+                                false,
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+
+            if report.status == ExecutionReportStatus::Timeout {
+                log::warn!(
+                    "Betfair Timeout for order list. \
+                     Orders may be live, awaiting OCM reconciliation",
+                );
+                return Ok(());
+            }
+
+            if let Some(instruction_reports) = &report.instruction_reports {
+                for (ir, (client_oid, strategy_id, order)) in
+                    instruction_reports.iter().zip(order_snapshots.iter())
+                {
+                    match ir.status {
+                        InstructionReportStatus::Success => {
+                            if let Some(bet_id) = &ir.bet_id {
+                                let venue_order_id = VenueOrderId::from(bet_id.as_str());
+                                let ts_event = clock.get_time_ns();
+
+                                emit_http_accept_if_claimed(&ocm_state, client_oid, || {
+                                    emitter.emit_order_accepted(order, venue_order_id, ts_event);
+                                });
+                            }
+                        }
+                        InstructionReportStatus::Timeout => {
+                            log::warn!(
+                                "Submit timeout for {client_oid}: \
+                                 leaving SUBMITTED for reconciliation",
+                            );
+                        }
+                        InstructionReportStatus::Failure => {
+                            let reason = format_place_instruction_reason(ir, &report);
+                            if should_emit_http_reject(&ocm_state, client_oid, &reason) {
+                                let ts_event = clock.get_time_ns();
+                                emitter.emit_order_rejected_event(
+                                    *strategy_id,
+                                    instrument_id,
+                                    *client_oid,
+                                    &reason,
+                                    ts_event,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        });
+
+        Ok(())
+    }
+}
+
+struct OcmProcessingContext<'a> {
+    account_id: AccountId,
+    currency: Currency,
+    emitter: &'a ExecutionEventEmitter,
+    ocm_state: &'a Arc<Mutex<OcmState>>,
+    data_sender: &'a tokio::sync::mpsc::UnboundedSender<DataEvent>,
+    ignore_external_orders: bool,
+    account_refresh_tx: Option<&'a tokio::sync::mpsc::UnboundedSender<()>>,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+}
+
+struct UnmatchedOrderContext<'a> {
+    order: &'a UnmatchedOrder,
+    instrument_id: InstrumentId,
+    account_id: AccountId,
+    currency: Currency,
+    emitter: &'a ExecutionEventEmitter,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+}
+
+/// Paginates `list_current_orders` into `OrderStatusReport`s without touching
+/// the engine cache, so it is callable from any tokio task.
+async fn fetch_order_status_reports_via_http(
+    http_client: &Arc<BetfairHttpClient>,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    market_ids: Option<Vec<String>>,
+    open_only: bool,
+    ocm_state: &Arc<Mutex<OcmState>>,
+) -> anyhow::Result<Vec<OrderStatusReport>> {
+    let order_projection = if open_only {
+        Some(OrderProjection::Executable)
+    } else {
+        Some(OrderProjection::All)
+    };
+
+    let mut reports = Vec::new();
+    let mut from_record: u32 = 0;
+
+    loop {
+        let params = ListCurrentOrdersParams {
+            bet_ids: None,
+            market_ids: market_ids.clone(),
+            order_projection,
+            customer_order_refs: None,
+            customer_strategy_refs: None,
+            date_range: None,
+            order_by: None,
+            sort_dir: None,
+            from_record: if from_record > 0 {
+                Some(from_record)
+            } else {
+                None
+            },
+            record_count: None,
+        };
+
+        let response = list_current_orders_with_retry(http_client, &params).await?;
+        let page_size = response.current_orders.len() as u32;
+
+        for order in &response.current_orders {
+            match parse_current_order_report(order, account_id, ts_init) {
+                Ok(mut r) => {
+                    if let Some(ref rfo) = order.customer_order_ref
+                        && let Ok(state) = ocm_state.lock()
+                        && let Some(full_id) = state.resolve_client_order_id(Some(rfo.as_str()))
+                    {
+                        r.client_order_id = Some(full_id);
+                    }
+                    reports.push(r);
+                }
+                Err(e) => log::warn!("Failed to parse order report for {}: {e}", order.bet_id),
+            }
+        }
+
+        if !response.more_available {
+            break;
+        }
+
+        from_record += page_size;
+    }
+
+    Ok(reports)
+}
+
+/// Paginates `list_current_orders` into `FillReport`s without touching the
+/// engine cache, so it is callable from any tokio task.
+async fn fetch_fill_reports_via_http(
+    http_client: &Arc<BetfairHttpClient>,
+    account_id: AccountId,
+    currency: Currency,
+    ts_init: UnixNanos,
+    market_ids: Option<Vec<String>>,
+    date_range: Option<TimeRange>,
+    ocm_state: &Arc<Mutex<OcmState>>,
+) -> anyhow::Result<Vec<FillReport>> {
+    let mut orders = Vec::new();
+    let mut from_record: u32 = 0;
+
+    loop {
+        let params = ListCurrentOrdersParams {
+            bet_ids: None,
+            market_ids: market_ids.clone(),
+            order_projection: Some(OrderProjection::All),
+            customer_order_refs: None,
+            customer_strategy_refs: None,
+            date_range: date_range.clone(),
+            order_by: None,
+            sort_dir: None,
+            from_record: if from_record > 0 {
+                Some(from_record)
+            } else {
+                None
+            },
+            record_count: None,
+        };
+
+        let response = list_current_orders_with_retry(http_client, &params).await?;
+        let page_size = response.current_orders.len() as u32;
+
+        orders.extend(response.current_orders);
+
+        if !response.more_available {
+            break;
+        }
+
+        from_record += page_size;
+    }
+
+    let mut state = ocm_state
+        .lock()
+        .map_err(|_| anyhow::anyhow!("OCM state lock poisoned"))?;
+    Ok(build_incremental_fill_reports(
+        &orders, &mut state, account_id, currency, ts_init,
+    ))
+}
+
+fn build_incremental_fill_reports(
+    orders: &[CurrentOrderSummary],
+    state: &mut OcmState,
+    account_id: AccountId,
+    currency: Currency,
+    ts_init: UnixNanos,
+) -> Vec<FillReport> {
+    let mut reports = Vec::new();
+
+    for order in orders {
+        let size_matched = order.size_matched.unwrap_or(Decimal::ZERO);
+        let size_voided = order.size_voided.unwrap_or(Decimal::ZERO);
+        let gross_matched = size_matched + size_voided;
+        if gross_matched == Decimal::ZERO {
+            continue;
+        }
+
+        if let Err(e) = parse_betfair_timestamp(&order.placed_date) {
+            log::warn!("Failed to parse fill report for {}: {e}", order.bet_id);
+            continue;
+        }
+
+        let has_applied_fill_lots = state.fill_tracker.has_fill_lots(&order.bet_id);
+        let cumulative = if has_applied_fill_lots {
+            gross_matched
+        } else {
+            size_matched
+        };
+        let incremental_fill = if has_applied_fill_lots && size_voided > Decimal::ZERO {
+            state.fill_tracker.advance_cumulative_fill_with_voids(
+                &order.bet_id,
+                cumulative,
+                size_voided,
+                order.average_price_matched,
+                order.price_size.price,
+            )
+        } else {
+            state.fill_tracker.advance_cumulative_fill(
+                &order.bet_id,
+                cumulative,
+                order.average_price_matched,
+                order.price_size.price,
+            )
+        };
+
+        if !has_applied_fill_lots && incremental_fill.is_some() {
+            state.fill_tracker.sync_order(
+                &order.bet_id,
+                gross_matched,
+                order.average_price_matched.unwrap_or(Decimal::ZERO),
+            );
+        }
+
+        if !has_applied_fill_lots {
+            state
+                .fill_tracker
+                .sync_voided_qty(&order.bet_id, size_voided);
+        }
+        let Some((trade_id, last_qty, last_px)) = incremental_fill else {
+            continue;
+        };
+
+        match parse_current_order_fill_report(
+            order, account_id, currency, trade_id, last_qty, last_px, ts_init,
+        ) {
+            Ok(mut report) => {
+                if let Some(ref rfo) = order.customer_order_ref
+                    && let Some(full_id) = state.resolve_client_order_id(Some(rfo.as_str()))
+                {
+                    report.client_order_id = Some(full_id);
+                }
+                reports.push(report);
+            }
+            Err(e) => log::warn!("Failed to parse fill report for {}: {e}", order.bet_id),
+        }
+    }
+
+    reports
+}
+
+/// Builds an [`ExecutionMassStatus`] over `lookback_mins` of REST history.
+#[expect(clippy::too_many_arguments)]
+async fn fetch_post_reconnect_mass_status(
+    http_client: &Arc<BetfairHttpClient>,
+    client_id: ClientId,
+    account_id: AccountId,
+    currency: Currency,
+    clock: &'static AtomicTime,
+    market_ids: Option<Vec<String>>,
+    lookback_mins: u64,
+    ocm_state: &Arc<Mutex<OcmState>>,
+) -> anyhow::Result<ExecutionMassStatus> {
+    let ts_now = clock.get_time_ns();
+    let lookback_ns = lookback_mins
+        .saturating_mul(60)
+        .saturating_mul(NANOSECONDS_IN_SECOND);
+    let start = UnixNanos::from(ts_now.as_u64().saturating_sub(lookback_ns));
+
+    let date_range = TimeRange {
+        from: Some(start.to_rfc3339()),
+        to: None,
+    };
+
+    let (order_reports, fill_reports) = tokio::try_join!(
+        fetch_order_status_reports_via_http(
+            http_client,
+            account_id,
+            ts_now,
+            market_ids.clone(),
+            false,
+            ocm_state,
+        ),
+        fetch_fill_reports_via_http(
+            http_client,
+            account_id,
+            currency,
+            ts_now,
+            market_ids,
+            Some(date_range),
+            ocm_state,
+        ),
+    )?;
+
+    let mut mass_status =
+        ExecutionMassStatus::new(client_id, account_id, *BETFAIR_VENUE, ts_now, None);
+    mass_status.add_order_reports(order_reports);
+    mass_status.add_fill_reports(fill_reports);
+    Ok(mass_status)
+}
+
+fn list_current_orders_filter_bet_id(bet_id: String) -> ListCurrentOrdersParams {
+    ListCurrentOrdersParams {
+        bet_ids: Some(vec![bet_id]),
+        market_ids: None,
+        order_projection: None,
+        customer_order_refs: None,
+        customer_strategy_refs: None,
+        date_range: None,
+        order_by: None,
+        sort_dir: None,
+        from_record: None,
+        record_count: None,
+    }
+}
+
+fn list_current_orders_filter_ref(customer_order_ref: String) -> ListCurrentOrdersParams {
+    ListCurrentOrdersParams {
+        bet_ids: None,
+        market_ids: None,
+        order_projection: None,
+        customer_order_refs: Some(vec![customer_order_ref]),
+        customer_strategy_refs: None,
+        date_range: None,
+        order_by: None,
+        sort_dir: None,
+        from_record: None,
+        record_count: None,
+    }
+}
+
+fn extend_unique(
+    candidates: &mut Vec<CurrentOrderSummary>,
+    seen: &mut AHashSet<String>,
+    orders: Vec<CurrentOrderSummary>,
+) {
+    for order in orders {
+        if seen.insert(order.bet_id.clone()) {
+            candidates.push(order);
+        }
+    }
+}
+
+fn select_order_for_query(
+    orders: &[CurrentOrderSummary],
+    expected_instrument_id: InstrumentId,
+    expected_client_order_id: ClientOrderId,
+    expected_venue_order_id: Option<VenueOrderId>,
+) -> Option<&CurrentOrderSummary> {
+    let matching: Vec<&CurrentOrderSummary> = orders
+        .iter()
+        .filter(|o| {
+            make_instrument_id(&o.market_id, o.selection_id, o.handicap) == expected_instrument_id
+        })
+        .collect();
+
+    let candidates: Vec<&CurrentOrderSummary> = if matching.is_empty() {
+        // No instrument match: accept only an exact venue_order_id hit
+        // (pre-existing orders without a recognizable customer_order_ref).
+        // A lone foreign-instrument candidate is not enough, since a 32-char
+        // customer_order_ref collision can surface a single unrelated bet.
+        if let Some(vid) = expected_venue_order_id
+            && let Some(order) = orders.iter().find(|o| o.bet_id == vid.as_str())
+        {
+            return Some(order);
+        }
+        log::warn!(
+            "Betfair query_order returned {} orders for client_order_id={expected_client_order_id}, none matching instrument {expected_instrument_id}; skipping to avoid cross-instrument reconciliation",
+            orders.len(),
+        );
+        return None;
+    } else {
+        matching
+    };
+
+    // Prefer EXECUTABLE so a live replacement wins over a cancelled
+    // predecessor sharing the same customer_order_ref.
+    let executable: Vec<&CurrentOrderSummary> = candidates
+        .iter()
+        .copied()
+        .filter(|o| o.status == BetfairOrderStatus::Executable)
+        .collect();
+
+    let pool = if executable.is_empty() {
+        candidates
+    } else {
+        executable
+    };
+
+    // Tiebreaker: most recently placed bet. Picks the replacement over the
+    // predecessor even when both are already terminal by poll time.
+    pool.into_iter()
+        .max_by(|a, b| a.placed_date.cmp(&b.placed_date))
+}
+
+async fn list_current_orders_with_retry(
+    http_client: &Arc<BetfairHttpClient>,
+    params: &ListCurrentOrdersParams,
+) -> anyhow::Result<CurrentOrderSummaryReport> {
+    const RATE_LIMIT_RETRY_DELAY_SECS: u64 = 5;
+
+    match http_client
+        .send_betting(METHOD_LIST_CURRENT_ORDERS, params)
+        .await
+    {
+        Ok(r) => Ok(r),
+        Err(e) if e.is_session_error() || e.is_rate_limit_error() => {
+            if e.is_rate_limit_error() {
+                log::warn!("Rate limited, retrying in {RATE_LIMIT_RETRY_DELAY_SECS}s");
+                tokio::time::sleep(tokio::time::Duration::from_secs(
+                    RATE_LIMIT_RETRY_DELAY_SECS,
+                ))
+                .await;
+            } else {
+                log::warn!("Session error, refreshing session");
+
+                if http_client.keep_alive().await.is_err() {
+                    let _ = http_client.reconnect().await;
+                }
+            }
+            http_client
+                .send_betting(METHOD_LIST_CURRENT_ORDERS, params)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+// Claims and emits the HTTP place acceptance while holding the `OcmState` lock. The OCM
+// handler emits under the same lock, so a racing OCM fill cannot enqueue ahead of this
+// acceptance. No-op if the OCM stream already reported the order or the accept was claimed.
+fn emit_http_accept_if_claimed(
+    ocm_state: &Arc<Mutex<OcmState>>,
+    client_order_id: &ClientOrderId,
+    emit: impl FnOnce(),
+) {
+    let Ok(mut state) = ocm_state.lock() else {
+        log::error!("OcmState mutex poisoned");
+        emit();
+        return;
+    };
+
+    if state
+        .stream_reported_client_orders
+        .contains(client_order_id)
+    {
+        log::debug!(
+            "Suppressing late HTTP acceptance for {client_order_id}: OCM already reported order state"
+        );
+        return;
+    }
+
+    if state.mark_accepted(*client_order_id) {
+        emit();
+    }
+}
+
+// Returns `false` if the OCM stream already reported on this order, so the
+// HTTP rejection event should be suppressed to avoid an `InvalidStateTrigger`
+// against the local order state machine.
+fn should_emit_http_reject(
+    ocm_state: &Arc<Mutex<OcmState>>,
+    client_order_id: &ClientOrderId,
+    reason: &str,
+) -> bool {
+    let Ok(state) = ocm_state.lock() else {
+        log::error!("OcmState mutex poisoned");
+        return true;
+    };
+
+    if state
+        .stream_reported_client_orders
+        .contains(client_order_id)
+    {
+        log::debug!(
+            "Suppressing late HTTP rejection for {client_order_id}: OCM already reported order state ({reason})"
+        );
+        return false;
+    }
+
+    true
+}
+
+fn format_betfair_reason(
+    error_message: Option<&str>,
+    error_code: Option<impl fmt::Debug>,
+    fallback: Option<String>,
+    unknown: &str,
+) -> String {
+    if let Some(message) = error_message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return match error_code {
+            Some(code) => format!("{message} ({code:?})"),
+            None => message.to_string(),
+        };
+    }
+
+    error_code
+        .map(|code| format!("{code:?}"))
+        .or(fallback.filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| unknown.to_string())
+}
+
+fn format_place_instruction_reason(
+    instruction_report: &PlaceInstructionReport,
+    report: &PlaceExecutionReport,
+) -> String {
+    format_betfair_reason(
+        instruction_report.error_message.as_deref(),
+        instruction_report.error_code,
+        report_fallback(report.error_message.as_deref(), report.error_code),
+        "unknown error",
+    )
+}
+
+fn format_cancel_instruction_reason(
+    error_message: Option<&str>,
+    error_code: Option<InstructionReportErrorCode>,
+    report_error_message: Option<&str>,
+    report_error_code: Option<ExecutionReportErrorCode>,
+) -> String {
+    format_betfair_reason(
+        error_message,
+        error_code,
+        report_fallback(report_error_message, report_error_code),
+        "unknown instruction error",
+    )
+}
+
+fn format_replace_instruction_reason(
+    instruction_report: &ReplaceInstructionReport,
+    report: &ReplaceExecutionReport,
+) -> String {
+    let nested_reason = instruction_report
+        .place_instruction_report
+        .as_ref()
+        .and_then(|ir| instruction_fallback(ir.error_message.as_deref(), ir.error_code))
+        .or_else(|| {
+            instruction_report
+                .cancel_instruction_report
+                .as_ref()
+                .and_then(|ir| instruction_fallback(ir.error_message.as_deref(), ir.error_code))
+        });
+
+    format_betfair_reason(
+        instruction_report.error_message.as_deref(),
+        instruction_report.error_code,
+        nested_reason
+            .or_else(|| report_fallback(report.error_message.as_deref(), report.error_code)),
+        "unknown instruction error",
+    )
+}
+
+fn report_fallback(
+    error_message: Option<&str>,
+    error_code: Option<ExecutionReportErrorCode>,
+) -> Option<String> {
+    error_message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| error_code.map(|code| format!("{code:?}")))
+}
+
+fn instruction_fallback(
+    error_message: Option<&str>,
+    error_code: Option<InstructionReportErrorCode>,
+) -> Option<String> {
+    error_message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| error_code.map(|code| format!("{code:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+    use nautilus_model::{
+        identifiers::{StrategyId, TraderId},
+        types::Quantity,
+    };
+    use rstest::rstest;
+    use rust_decimal::Decimal;
+
+    use super::*;
+    use crate::common::testing::{load_test_json, parse_jsonrpc};
+
+    #[rstest]
+    #[case(
+        Some("Price out of range"),
+        Some(InstructionReportErrorCode::InvalidOdds),
+        None,
+        "unknown",
+        "Price out of range (InvalidOdds)"
+    )]
+    #[case(
+        Some("Price out of range"),
+        None,
+        None,
+        "unknown",
+        "Price out of range"
+    )]
+    #[case(
+        None,
+        Some(InstructionReportErrorCode::ErrorInOrder),
+        None,
+        "unknown",
+        "ErrorInOrder"
+    )]
+    #[case(None, None, Some("report-level msg".to_string()), "unknown", "report-level msg")]
+    #[case(None, None, None, "unknown error", "unknown error")]
+    #[case(
+        Some("  "),
+        Some(InstructionReportErrorCode::ErrorInOrder),
+        None,
+        "unknown",
+        "ErrorInOrder"
+    )]
+    #[case(Some(""), None, Some(String::new()), "fallback", "fallback")]
+    #[case(Some("  \n "), None, Some("  ".to_string()), "unknown", "unknown")]
+    fn test_format_betfair_reason(
+        #[case] error_message: Option<&str>,
+        #[case] error_code: Option<InstructionReportErrorCode>,
+        #[case] fallback: Option<String>,
+        #[case] unknown: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            format_betfair_reason(error_message, error_code, fallback, unknown),
+            expected,
+        );
+    }
+
+    #[rstest]
+    fn test_ocm_state_register_and_resolve() {
+        let mut state = OcmState::default();
+        let client_oid = ClientOrderId::from("O-20240101-001");
+
+        state.register_customer_order_ref(client_oid);
+
+        let rfo = make_customer_order_ref(client_oid.as_str());
+        let resolved = state.resolve_client_order_id(Some(&rfo));
+        assert_eq!(resolved, Some(client_oid));
+    }
+
+    #[rstest]
+    fn test_ocm_state_resolve_none_for_unknown_rfo() {
+        let state = OcmState::default();
+        assert!(state.resolve_client_order_id(Some("unknown")).is_none());
+        assert!(state.resolve_client_order_id(None).is_none());
+    }
+
+    #[rstest]
+    fn test_ocm_state_register_with_legacy() {
+        let mut state = OcmState::default();
+        let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
+        let client_oid = ClientOrderId::from(id);
+
+        state.register_customer_order_ref_with_legacy(client_oid);
+
+        let rfo_current = make_customer_order_ref(id);
+        let rfo_legacy = make_customer_order_ref_legacy(id);
+        assert_ne!(rfo_current, rfo_legacy);
+
+        assert_eq!(
+            state.resolve_client_order_id(Some(&rfo_current)),
+            Some(client_oid)
+        );
+        assert_eq!(
+            state.resolve_client_order_id(Some(&rfo_legacy)),
+            Some(client_oid)
+        );
+    }
+
+    #[rstest]
+    fn test_ocm_state_remove_customer_order_refs() {
+        let mut state = OcmState::default();
+        let id = "O-20240101-550e8400-e29b-41d4-a716-446655440000";
+        let client_oid = ClientOrderId::from(id);
+
+        state.register_customer_order_ref_with_legacy(client_oid);
+        state.remove_customer_order_refs(&client_oid);
+
+        let rfo_current = make_customer_order_ref(id);
+        let rfo_legacy = make_customer_order_ref_legacy(id);
+        assert!(state.resolve_client_order_id(Some(&rfo_current)).is_none());
+        assert!(state.resolve_client_order_id(Some(&rfo_legacy)).is_none());
+    }
+
+    #[rstest]
+    fn test_http_accept_emits_when_unclaimed() {
+        let state = Arc::new(Mutex::new(OcmState::default()));
+        let client_oid = ClientOrderId::from("O-001");
+
+        let mut emitted = false;
+        emit_http_accept_if_claimed(&state, &client_oid, || emitted = true);
+        assert!(emitted, "first HTTP accept must emit");
+
+        // A second claim for the same order is suppressed (already accepted).
+        let mut emitted_again = false;
+        emit_http_accept_if_claimed(&state, &client_oid, || emitted_again = true);
+        assert!(!emitted_again, "already-accepted order must not re-emit");
+    }
+
+    #[rstest]
+    fn test_http_accept_suppressed_after_stream_report() {
+        let client_oid = ClientOrderId::from("O-001");
+        let mut inner = OcmState::default();
+        inner.stream_reported_client_orders.insert(client_oid);
+        let state = Arc::new(Mutex::new(inner));
+
+        let mut emitted = false;
+        emit_http_accept_if_claimed(&state, &client_oid, || emitted = true);
+        assert!(!emitted, "OCM-reported order must suppress the HTTP accept");
+    }
+
+    #[rstest]
+    fn test_should_emit_http_reject_without_stream_report() {
+        let state = Arc::new(Mutex::new(OcmState::default()));
+        let client_oid = ClientOrderId::from("O-001");
+
+        assert!(should_emit_http_reject(
+            &state,
+            &client_oid,
+            "BetLapsedPriceImprovementTooLarge",
+        ));
+    }
+
+    #[rstest]
+    fn test_should_not_emit_http_reject_after_stream_report() {
+        // OCM-first race: the stream has already moved the order through
+        // a terminal state (e.g. lapsed). A late HTTP rejection would
+        // hit InvalidStateTrigger and pollute the own book audit log.
+        let client_oid = ClientOrderId::from("O-001");
+        let mut inner = OcmState::default();
+        inner.stream_reported_client_orders.insert(client_oid);
+        let state = Arc::new(Mutex::new(inner));
+
+        assert!(!should_emit_http_reject(
+            &state,
+            &client_oid,
+            "BetLapsedPriceImprovementTooLarge",
+        ));
+    }
+
+    fn cancel_unmatched_order(
+        bet_id: &str,
+        rfo: Option<String>,
+    ) -> crate::stream::messages::UnmatchedOrder {
+        crate::stream::messages::UnmatchedOrder {
+            id: bet_id.to_string(),
+            p: Decimal::new(30, 1),
+            s: Decimal::new(20, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::ExecutionComplete,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo,
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: None,
+            sm: None,
+            sr: None,
+            sl: None,
+            sc: Some(Decimal::new(20, 0)),
+            sv: None,
+            lsrc: Some(crate::common::enums::LapseStatusReasonCode::SpInPlay),
+        }
+    }
+
+    fn emitter_with_receiver(
+        account_id: AccountId,
+    ) -> (
+        ExecutionEventEmitter,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let clock = get_atomic_clock_realtime();
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TESTER-001"),
+            account_id,
+            AccountType::Betting,
+            None,
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+        (emitter, rx)
+    }
+
+    #[rstest]
+    fn test_tracked_cancel_emits_direct_order_canceled() {
+        // A tracked cancel must emit a direct OrderCanceled, not a deferrable report.
+        let account_id = AccountId::from("BETFAIR-001");
+        let client_order_id = ClientOrderId::from("O-CANCEL-001");
+        let strategy_id = StrategyId::from("S-QUOTER");
+
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id);
+        inner.register_order_identity(client_order_id, strategy_id);
+        inner.mark_accepted(client_order_id); // accepted before cancel (no synthesized accept)
+        let ocm_state = Arc::new(Mutex::new(inner));
+
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let rfo = make_customer_order_ref(client_order_id.as_str());
+        let uo = cancel_unmatched_order("bet_cancel", Some(rfo));
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(processed);
+
+        match rx.try_recv().expect("expected an execution event") {
+            ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) => {
+                assert_eq!(canceled.client_order_id, client_order_id);
+                assert_eq!(canceled.strategy_id, strategy_id);
+                assert_eq!(
+                    canceled.venue_order_id,
+                    Some(VenueOrderId::from("bet_cancel"))
+                );
+            }
+            other => panic!("expected a direct OrderCanceled event, was {other:?}"),
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "tracked cancel must not also emit a status report",
+        );
+    }
+
+    #[rstest]
+    fn test_untracked_cancel_emits_status_report() {
+        // An order with no registered identity is external: its cancel takes the report path.
+        let account_id = AccountId::from("BETFAIR-001");
+        let ocm_state = Arc::new(Mutex::new(OcmState::default()));
+
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let uo = cancel_unmatched_order("bet_external", Some("EXTERNAL-REF".to_string()));
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(processed);
+
+        match rx.try_recv().expect("expected an execution event") {
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+                assert_eq!(report.order_status, OrderStatus::Canceled);
+                assert_eq!(report.venue_order_id, VenueOrderId::from("bet_external"));
+            }
+            other => panic!("expected an OrderStatusReport, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_untracked_order_with_fill_reports_with_resolved_id() {
+        // Resolved rfo but untracked: the fill is reported with the resolved
+        // client_order_id patched on.
+        let account_id = AccountId::from("BETFAIR-001");
+        let client_order_id = ClientOrderId::from("O-EXT-FILL");
+
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id); // resolves, but no identity
+        let ocm_state = Arc::new(Mutex::new(inner));
+
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let rfo = make_customer_order_ref(client_order_id.as_str());
+        let uo = fill_unmatched_order("bet_ext_fill", Some(rfo), Decimal::new(10, 0));
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(processed);
+
+        match rx.try_recv().expect("expected a fill report") {
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                assert_eq!(fill.client_order_id, Some(client_order_id));
+                assert_eq!(fill.last_qty.as_decimal(), Decimal::new(10, 0));
+            }
+            other => panic!("expected a FillReport for untracked fill, was {other:?}"),
+        }
+
+        match rx.try_recv().expect("expected a status report") {
+            ExecutionEvent::Report(ExecutionReport::Order(_)) => {}
+            other => panic!("expected an OrderStatusReport, was {other:?}"),
+        }
+    }
+
+    #[rstest]
+    fn test_unparsable_order_returns_false_without_emitting() {
+        let account_id = AccountId::from("BETFAIR-001");
+        let ocm_state = Arc::new(Mutex::new(OcmState::default()));
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+
+        let mut uo = cancel_unmatched_order("bet_bad", None);
+        uo.pt = None; // LIMIT without persistence type -> parse error
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(!processed);
+        assert!(rx.try_recv().is_err(), "unparsable order must emit nothing");
+    }
+
+    #[rstest]
+    fn test_process_ocm_voided_emits_custom_data() {
+        // An ExecutionComplete order with size_voided > 0 publishes a
+        // BetfairOrderVoided custom data event.
+        let data = crate::common::testing::load_test_json("stream/ocm_VOIDED.json");
+        let ocm = match crate::stream::messages::stream_decode(data.as_bytes()).unwrap() {
+            crate::stream::messages::StreamMessage::OrderChange(ocm) => ocm,
+            other => panic!("expected an OCM stream message, was {other:?}"),
+        };
+
+        let account_id = AccountId::from("BETFAIR-001");
+        let ocm_state = Arc::new(Mutex::new(OcmState::default()));
+        let (emitter, _rx) = emitter_with_receiver(account_id);
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (account_refresh_tx, mut account_refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        BetfairExecutionClient::process_ocm(
+            &ocm,
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            &data_tx,
+            None,
+            false,
+            Some(&account_refresh_tx),
+        );
+
+        let voided = std::iter::from_fn(|| data_rx.try_recv().ok())
+            .any(|event| matches!(event, DataEvent::Data(Data::Custom(_))));
+        assert!(voided, "voided OCM must publish a custom voided data event");
+        assert!(account_refresh_rx.try_recv().is_ok());
+    }
+
+    #[rstest]
+    #[case("stream/ocm_VOIDED.json", Decimal::new(50, 0), Decimal::new(50, 0))]
+    #[case(
+        "stream/ocm_VOIDED_partial.json",
+        Decimal::new(60, 0),
+        Decimal::new(40, 0)
+    )]
+    fn test_tracked_void_fixture_emits_terminal_fill_correction(
+        #[case] fixture: &str,
+        #[case] matched: Decimal,
+        #[case] voided: Decimal,
+    ) {
+        let data = crate::common::testing::load_test_json(fixture);
+        let ocm = match crate::stream::messages::stream_decode(data.as_bytes()).unwrap() {
+            crate::stream::messages::StreamMessage::OrderChange(ocm) => ocm,
+            other => panic!("expected an OCM stream message, was {other:?}"),
+        };
+        let market = &ocm.oc.as_ref().unwrap()[0];
+        let runner = &market.orc.as_ref().unwrap()[0];
+        let uo = &runner.uo.as_ref().unwrap()[0];
+        let client_order_id = ClientOrderId::from(uo.rfo.as_deref().unwrap());
+        let strategy_id = StrategyId::from("S-VOID");
+        let account_id = AccountId::from("BETFAIR-001");
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id);
+        inner.register_order_identity(client_order_id, strategy_id);
+        inner.mark_accepted(client_order_id);
+        let state = Arc::new(Mutex::new(inner));
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            uo,
+            make_instrument_id(&market.id, runner.id, Decimal::ZERO),
+            account_id,
+            Currency::GBP(),
+            &emitter,
+            &state,
+            parse_millis_timestamp(ocm.pt),
+            parse_millis_timestamp(ocm.pt),
+        );
+
+        let filled = match rx.try_recv().unwrap() {
+            ExecutionEvent::Order(OrderEventAny::Filled(event)) => event,
+            other => panic!("expected OrderFilled, was {other:?}"),
+        };
+        let fill_voided = match rx.try_recv().unwrap() {
+            ExecutionEvent::Order(OrderEventAny::FillVoided(event)) => event,
+            other => panic!("expected OrderFillVoided, was {other:?}"),
+        };
+        assert!(processed);
+        assert_eq!(filled.last_qty.as_decimal(), matched);
+        assert_ne!(fill_voided.trade_id, filled.trade_id);
+        assert_eq!(fill_voided.voided_qty.as_decimal(), voided);
+        assert_eq!(fill_voided.commission_voided, None);
+        assert!(!fill_voided.is_reopened);
+        assert_eq!(fill_voided.causation_id, Some(filled.event_id));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_terminal_bet_allows_increased_cumulative_void_report() {
+        let data = crate::common::testing::load_test_json("stream/ocm_VOIDED_partial.json");
+        let ocm = match crate::stream::messages::stream_decode(data.as_bytes()).unwrap() {
+            crate::stream::messages::StreamMessage::OrderChange(ocm) => ocm,
+            other => panic!("expected an OCM stream message, was {other:?}"),
+        };
+        let market = &ocm.oc.as_ref().unwrap()[0];
+        let runner = &market.orc.as_ref().unwrap()[0];
+        let mut uo = runner.uo.as_ref().unwrap()[0].clone();
+        let client_order_id = ClientOrderId::from(uo.rfo.as_deref().unwrap());
+        let account_id = AccountId::from("BETFAIR-001");
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id);
+        inner.register_order_identity(client_order_id, StrategyId::from("S-VOID"));
+        inner.mark_accepted(client_order_id);
+        let state = Arc::new(Mutex::new(inner));
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let instrument_id = make_instrument_id(&market.id, runner.id, Decimal::ZERO);
+        let ts = parse_millis_timestamp(ocm.pt);
+
+        let first = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            instrument_id,
+            account_id,
+            Currency::GBP(),
+            &emitter,
+            &state,
+            ts,
+            ts,
+        );
+        let first_events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        uo.sm = Some(Decimal::new(50, 0));
+        uo.sv = Some(Decimal::new(50, 0));
+        let increased = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            instrument_id,
+            account_id,
+            Currency::GBP(),
+            &emitter,
+            &state,
+            ts,
+            ts,
+        );
+        let report = match rx.try_recv().unwrap() {
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => report,
+            other => panic!("expected an order status report, was {other:?}"),
+        };
+        let duplicate = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            instrument_id,
+            account_id,
+            Currency::GBP(),
+            &emitter,
+            &state,
+            ts,
+            ts,
+        );
+
+        assert!(first);
+        assert_eq!(first_events.len(), 2);
+        assert!(increased);
+        assert_eq!(report.order_status, OrderStatus::Voided);
+        assert_eq!(report.filled_qty, Quantity::from("50.00"));
+        assert!(!duplicate);
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn fill_unmatched_order(
+        bet_id: &str,
+        rfo: Option<String>,
+        size_matched: Decimal,
+    ) -> crate::stream::messages::UnmatchedOrder {
+        crate::stream::messages::UnmatchedOrder {
+            id: bet_id.to_string(),
+            p: Decimal::new(20, 1),
+            s: Decimal::new(20, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::Executable,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo,
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(20, 1)),
+            sm: Some(size_matched),
+            sr: None,
+            sl: None,
+            sc: None,
+            sv: None,
+            lsrc: None,
+        }
+    }
+
+    #[rstest]
+    fn test_tracked_fill_synthesizes_accept_then_emits_filled() {
+        // First OCM is a fill with no prior accept: synthesize OrderAccepted, then OrderFilled.
+        let account_id = AccountId::from("BETFAIR-001");
+        let client_order_id = ClientOrderId::from("O-FILL-100");
+        let strategy_id = StrategyId::from("S-QUOTER");
+
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id);
+        inner.register_order_identity(client_order_id, strategy_id);
+        let ocm_state = Arc::new(Mutex::new(inner));
+
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let rfo = make_customer_order_ref(client_order_id.as_str());
+        let uo = fill_unmatched_order("bet_fill", Some(rfo), Decimal::new(10, 0));
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(processed);
+
+        match rx.try_recv().expect("expected an accepted event") {
+            ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) => {
+                assert_eq!(accepted.client_order_id, client_order_id);
+                assert_eq!(accepted.strategy_id, strategy_id);
+            }
+            other => panic!("expected a synthesized OrderAccepted, was {other:?}"),
+        }
+
+        match rx.try_recv().expect("expected a filled event") {
+            ExecutionEvent::Order(OrderEventAny::Filled(filled)) => {
+                assert_eq!(filled.client_order_id, client_order_id);
+                assert_eq!(filled.strategy_id, strategy_id);
+                assert_eq!(filled.venue_order_id, VenueOrderId::from("bet_fill"));
+                assert_eq!(filled.last_qty.as_decimal(), Decimal::new(10, 0));
+            }
+            other => panic!("expected a direct OrderFilled event, was {other:?}"),
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "tracked fill must not also emit a report",
+        );
+    }
+
+    #[rstest]
+    fn test_tracked_fill_on_accepted_order_skips_synth_accept() {
+        // Already accepted via HTTP ack: the tracked fill emits only OrderFilled,
+        // no duplicate accept.
+        let account_id = AccountId::from("BETFAIR-001");
+        let client_order_id = ClientOrderId::from("O-FILL-200");
+        let strategy_id = StrategyId::from("S-QUOTER");
+
+        let mut inner = OcmState::default();
+        inner.register_customer_order_ref(client_order_id);
+        inner.register_order_identity(client_order_id, strategy_id);
+        inner.mark_accepted(client_order_id); // already accepted via HTTP place ack
+        let ocm_state = Arc::new(Mutex::new(inner));
+
+        let (emitter, mut rx) = emitter_with_receiver(account_id);
+        let rfo = make_customer_order_ref(client_order_id.as_str());
+        let uo = fill_unmatched_order("bet_fill2", Some(rfo), Decimal::new(10, 0));
+
+        let processed = BetfairExecutionClient::process_unmatched_order(
+            &uo,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            account_id,
+            Currency::from("GBP"),
+            &emitter,
+            &ocm_state,
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(processed);
+
+        match rx.try_recv().expect("expected a filled event") {
+            ExecutionEvent::Order(OrderEventAny::Filled(filled)) => {
+                assert_eq!(filled.client_order_id, client_order_id);
+                assert_eq!(filled.last_qty.as_decimal(), Decimal::new(10, 0));
+            }
+            other => panic!("expected OrderFilled with no preceding accept, was {other:?}"),
+        }
+
+        assert!(
+            rx.try_recv().is_err(),
+            "already-accepted order must not re-synthesize OrderAccepted",
+        );
+    }
+
+    #[rstest]
+    fn test_ocm_state_suppress_cancel_for_replaced() {
+        let mut state = OcmState::default();
+        let client_oid = ClientOrderId::from("O-001");
+
+        state.replaced_venue_order_ids.insert("old_bet".to_string());
+        assert!(state.should_suppress_cancel(&client_oid, "old_bet"));
+        assert!(!state.should_suppress_cancel(&client_oid, "new_bet"));
+    }
+
+    #[rstest]
+    fn test_ocm_state_suppress_cancel_for_pending_replace() {
+        let mut state = OcmState::default();
+        let client_oid = ClientOrderId::from("O-001");
+
+        state
+            .pending_update_keys
+            .insert((client_oid, "old_bet".to_string()));
+
+        assert!(state.should_suppress_cancel(&client_oid, "old_bet"));
+        assert!(!state.should_suppress_cancel(&client_oid, "other_bet"));
+    }
+
+    #[rstest]
+    fn test_ocm_state_cleanup_terminal_with_pending_replace() {
+        let mut state = OcmState::default();
+        let client_oid = ClientOrderId::from("O-001");
+
+        state.register_customer_order_ref(client_oid);
+        state
+            .pending_update_keys
+            .insert((client_oid, "old_bet".to_string()));
+
+        // Should NOT remove refs because replace is pending
+        state.cleanup_terminal_order(&client_oid);
+        let rfo = make_customer_order_ref(client_oid.as_str());
+        assert!(state.resolve_client_order_id(Some(&rfo)).is_some());
+    }
+
+    #[rstest]
+    fn test_ocm_state_cleanup_terminal_without_pending() {
+        let mut state = OcmState::default();
+        let client_oid = ClientOrderId::from("O-001");
+
+        state.register_customer_order_ref(client_oid);
+
+        // Should remove refs because no pending replace
+        state.cleanup_terminal_order(&client_oid);
+        let rfo = make_customer_order_ref(client_oid.as_str());
+        assert!(state.resolve_client_order_id(Some(&rfo)).is_none());
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_from_orders() {
+        let mut state = OcmState::default();
+
+        let orders = vec![
+            OrderSyncEntry {
+                bet_id: "bet1".to_string(),
+                client_order_id: ClientOrderId::from("O-001"),
+                filled_qty: Decimal::new(10, 0),
+                avg_px: Decimal::new(25, 1),
+                is_closed: false,
+                trade_ids: Vec::new(),
+            },
+            OrderSyncEntry {
+                bet_id: "bet2".to_string(),
+                client_order_id: ClientOrderId::from("O-002"),
+                filled_qty: Decimal::new(5, 0),
+                avg_px: Decimal::new(30, 1),
+                is_closed: true,
+                trade_ids: Vec::new(),
+            },
+        ];
+
+        state.sync_from_orders(&orders);
+
+        // Open order: should have customer_order_ref registered
+        let rfo1 = make_customer_order_ref("O-001");
+        assert!(state.resolve_client_order_id(Some(&rfo1)).is_some());
+
+        // Closed order: should be in terminal_orders, no customer_order_ref
+        assert!(state.terminal_orders.contains("bet2"));
+        let rfo2 = make_customer_order_ref("O-002");
+        assert!(state.resolve_client_order_id(Some(&rfo2)).is_none());
+    }
+
+    #[rstest]
+    fn test_reconnect_signal_not_sent_on_initial_connection() {
+        let has_initial_connection = Arc::new(AtomicBool::new(false));
+        let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let has_initial = Arc::clone(&has_initial_connection);
+        let handler = move |_data: &[u8]| {
+            if has_initial.swap(true, Ordering::SeqCst) {
+                let _ = reconnect_tx.send(());
+            }
+        };
+
+        // First connection message: no signal
+        handler(br#"{"op":"connection","connectionId":"abc"}"#);
+        assert!(reconnect_rx.try_recv().is_err());
+        assert!(has_initial_connection.load(Ordering::SeqCst));
+    }
+
+    #[rstest]
+    fn test_reconnect_signal_sent_on_subsequent_connection() {
+        let has_initial_connection = Arc::new(AtomicBool::new(false));
+        let (reconnect_tx, mut reconnect_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+        let has_initial = Arc::clone(&has_initial_connection);
+        let tx = reconnect_tx;
+        let handler = move |_data: &[u8]| {
+            if has_initial.swap(true, Ordering::SeqCst) {
+                let _ = tx.send(());
+            }
+        };
+
+        // First connection: no signal
+        handler(br#"{"op":"connection","connectionId":"abc"}"#);
+        assert!(reconnect_rx.try_recv().is_err());
+
+        // Second connection: signal sent
+        handler(br#"{"op":"connection","connectionId":"def"}"#);
+        assert!(reconnect_rx.try_recv().is_ok());
+
+        // Third connection: signal sent again
+        handler(br#"{"op":"connection","connectionId":"ghi"}"#);
+        assert!(reconnect_rx.try_recv().is_ok());
+    }
+
+    #[rstest]
+    fn test_reconnect_sets_is_reconciling_flag() {
+        // Mirrors the production handler: a second Connection raises both flags.
+        let has_initial_connection = Arc::new(AtomicBool::new(false));
+        let pending_resync = Arc::new(AtomicBool::new(false));
+        let is_reconciling = Arc::new(AtomicBool::new(false));
+
+        let has_initial = Arc::clone(&has_initial_connection);
+        let pending = Arc::clone(&pending_resync);
+        let reconciling = Arc::clone(&is_reconciling);
+        let handler = move |_data: &[u8]| {
+            if has_initial.swap(true, Ordering::SeqCst) {
+                pending.store(true, Ordering::Release);
+                reconciling.store(true, Ordering::Release);
+            }
+        };
+
+        handler(br#"{"op":"connection","connectionId":"first"}"#);
+        assert!(!pending_resync.load(Ordering::Acquire));
+        assert!(!is_reconciling.load(Ordering::Acquire));
+
+        handler(br#"{"op":"connection","connectionId":"second"}"#);
+        assert!(pending_resync.load(Ordering::Acquire));
+        assert!(is_reconciling.load(Ordering::Acquire));
+    }
+
+    #[rstest]
+    fn test_ocm_state_persists_across_reconnections() {
+        let ocm_state = Arc::new(Mutex::new(OcmState::default()));
+
+        // Populate state before "reconnect"
+        {
+            let mut state = ocm_state.lock().unwrap();
+            let orders = vec![
+                OrderSyncEntry {
+                    bet_id: "bet1".to_string(),
+                    client_order_id: ClientOrderId::from("O-001"),
+                    filled_qty: Decimal::new(10, 0),
+                    avg_px: Decimal::new(25, 1),
+                    is_closed: false,
+                    trade_ids: Vec::new(),
+                },
+                OrderSyncEntry {
+                    bet_id: "bet2".to_string(),
+                    client_order_id: ClientOrderId::from("O-002"),
+                    filled_qty: Decimal::ZERO,
+                    avg_px: Decimal::ZERO,
+                    is_closed: true,
+                    trade_ids: Vec::new(),
+                },
+            ];
+            state.sync_from_orders(&orders);
+        }
+
+        // Verify state survives (simulates reconnection where Arc<Mutex<OcmState>> persists)
+        let state = ocm_state.lock().unwrap();
+        let rfo = make_customer_order_ref("O-001");
+        assert_eq!(
+            state.resolve_client_order_id(Some(&rfo)),
+            Some(ClientOrderId::from("O-001")),
+        );
+        assert!(state.terminal_orders.contains("bet2"));
+        assert!(!state.terminal_orders.contains("bet1"));
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_from_orders_populates_fill_tracker() {
+        let mut state = OcmState::default();
+
+        let orders = vec![OrderSyncEntry {
+            bet_id: "bet_fill".to_string(),
+            client_order_id: ClientOrderId::from("O-FILL-001"),
+            filled_qty: Decimal::new(15, 0),
+            avg_px: Decimal::new(30, 1),
+            is_closed: false,
+            trade_ids: Vec::new(),
+        }];
+
+        state.sync_from_orders(&orders);
+
+        // Fill tracker should be pre-populated so that a stream update with
+        // sm=15 does NOT produce a duplicate fill
+        let uo = crate::stream::messages::UnmatchedOrder {
+            id: "bet_fill".to_string(),
+            p: Decimal::new(30, 1),
+            s: Decimal::new(20, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::Executable,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo: Some("O-FILL-001".to_string()),
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(30, 1)),
+            sm: Some(Decimal::new(15, 0)),
+            sr: None,
+            sl: None,
+            sc: None,
+            sv: None,
+            lsrc: None,
+        };
+
+        let instrument_id = InstrumentId::from("1.234567-12345-0.0.BETFAIR");
+        let result = state.fill_tracker.maybe_fill_report(
+            &uo,
+            uo.s,
+            instrument_id,
+            AccountId::from("BETFAIR-001"),
+            Currency::from("GBP"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(
+            result.is_none(),
+            "synced fill should prevent duplicate fill report"
+        );
+    }
+
+    #[rstest]
+    fn test_terminal_stream_state_prevents_rest_fill_replay() {
+        let data = load_test_json("rest/list_current_orders_execution_complete.json");
+        let response: CurrentOrderSummaryReport = parse_jsonrpc(&data);
+        let mut state = OcmState::default();
+        let account_id = AccountId::from("BETFAIR-001");
+        let currency = Currency::GBP();
+
+        let mut stream_fill_count = 0;
+
+        for order in &response.current_orders {
+            let size_matched = order.size_matched.unwrap_or(Decimal::ZERO);
+
+            if state
+                .fill_tracker
+                .advance_cumulative_fill(
+                    &order.bet_id,
+                    size_matched,
+                    order.average_price_matched,
+                    order.price_size.price,
+                )
+                .is_some()
+            {
+                stream_fill_count += 1;
+            }
+            state.mark_terminal_order(order.bet_id.clone());
+        }
+
+        let replay = build_incremental_fill_reports(
+            &response.current_orders,
+            &mut state,
+            account_id,
+            currency,
+            UnixNanos::default(),
+        );
+
+        assert_eq!(stream_fill_count, 2);
+        assert!(replay.is_empty());
+    }
+
+    #[rstest]
+    fn test_terminal_marker_without_fill_state_allows_rest_recovery() {
+        let data = load_test_json("rest/list_current_orders_execution_complete.json");
+        let response: CurrentOrderSummaryReport = parse_jsonrpc(&data);
+        let mut state = OcmState::default();
+        for order in &response.current_orders {
+            state.mark_terminal_order(order.bet_id.clone());
+        }
+
+        let reports = build_incremental_fill_reports(
+            &response.current_orders,
+            &mut state,
+            AccountId::from("BETFAIR-001"),
+            Currency::GBP(),
+            UnixNanos::default(),
+        );
+
+        assert!(!reports.is_empty());
+    }
+
+    #[rstest]
+    fn test_first_seen_rest_void_does_not_suppress_later_matched_quantity() {
+        let mut order = make_summary(
+            "bet_void_then_fill",
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::ExecutionComplete,
+            "2026-04-18T10:00:00Z",
+        );
+        order.price_size.size = Decimal::new(60, 0);
+        order.size_matched = Some(Decimal::ZERO);
+        order.size_remaining = Some(Decimal::ZERO);
+        order.size_voided = Some(Decimal::new(50, 0));
+        let mut state = OcmState::default();
+        let account_id = AccountId::from("BETFAIR-001");
+
+        let first = build_incremental_fill_reports(
+            &[order.clone()],
+            &mut state,
+            account_id,
+            Currency::GBP(),
+            UnixNanos::default(),
+        );
+        order.size_matched = Some(Decimal::new(10, 0));
+        order.average_price_matched = Some(Decimal::new(25, 1));
+        let later = build_incremental_fill_reports(
+            &[order],
+            &mut state,
+            account_id,
+            Currency::GBP(),
+            UnixNanos::default(),
+        );
+
+        assert!(first.is_empty());
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].last_qty, Quantity::from("10.00"));
+        assert_eq!(later[0].last_px.as_decimal(), Decimal::new(25, 1));
+    }
+
+    #[rstest]
+    fn test_rest_void_with_applied_fill_lots_remains_unseen_until_applied() {
+        let bet_id = "bet_rest_void_pending";
+        let mut state = OcmState::default();
+        let initial = state.fill_tracker.advance_cumulative_fill(
+            bet_id,
+            Decimal::new(50, 0),
+            Some(Decimal::new(20, 1)),
+            Decimal::new(20, 1),
+        );
+        let mut order = make_summary(
+            bet_id,
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::ExecutionComplete,
+            "2026-04-18T10:00:00Z",
+        );
+        order.price_size.size = Decimal::new(70, 0);
+        order.size_matched = Some(Decimal::new(50, 0));
+        order.size_remaining = Some(Decimal::ZERO);
+        order.size_voided = Some(Decimal::new(20, 0));
+        order.average_price_matched = Some(Decimal::new(20, 1));
+
+        let reports = build_incremental_fill_reports(
+            &[order],
+            &mut state,
+            AccountId::from("BETFAIR-001"),
+            Currency::GBP(),
+            UnixNanos::default(),
+        );
+        let update = crate::stream::messages::UnmatchedOrder {
+            id: bet_id.to_string(),
+            p: Decimal::new(20, 1),
+            s: Decimal::new(70, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::ExecutionComplete,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo: None,
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(20, 1)),
+            sm: Some(Decimal::new(50, 0)),
+            sr: Some(Decimal::ZERO),
+            sl: None,
+            sc: None,
+            sv: Some(Decimal::new(20, 0)),
+            lsrc: None,
+        };
+
+        assert!(initial.is_some());
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].last_qty, Quantity::from("20.00"));
+        assert!(state.fill_tracker.has_unseen_fill_void(&update));
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_seeds_published_trade_ids_from_cache() {
+        use crate::stream::parse::make_trade_id;
+
+        let mut state = OcmState::default();
+
+        // Seeded filled_qty < sm: cumulative-size gate would pass, so only
+        // the trade-ids seeded by sync_from_orders can block the fill
+        let uo_for_id = crate::stream::messages::UnmatchedOrder {
+            id: "bet_seed".to_string(),
+            p: Decimal::new(25, 1),
+            s: Decimal::new(20, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::Executable,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo: Some("O-SEED-001".to_string()),
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(25, 1)),
+            sm: Some(Decimal::new(8, 0)),
+            sr: None,
+            sl: None,
+            sc: None,
+            sv: None,
+            lsrc: None,
+        };
+        let trade_id = make_trade_id(&uo_for_id).to_string();
+
+        let orders = vec![OrderSyncEntry {
+            bet_id: "bet_seed".to_string(),
+            client_order_id: ClientOrderId::from("O-SEED-001"),
+            filled_qty: Decimal::new(4, 0),
+            avg_px: Decimal::new(25, 1),
+            is_closed: false,
+            trade_ids: vec![trade_id],
+        }];
+
+        state.sync_from_orders(&orders);
+
+        let result = state.fill_tracker.maybe_fill_report(
+            &uo_for_id,
+            uo_for_id.s,
+            InstrumentId::from("1.234567-12345-0.0.BETFAIR"),
+            AccountId::from("BETFAIR-001"),
+            Currency::from("GBP"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        assert!(
+            result.is_none(),
+            "sync_from_orders must seed trade-ids so a known fill is not re-emitted \
+             even when the cumulative-size gate would pass",
+        );
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_from_orders_incremental_fill_after_sync() {
+        let mut state = OcmState::default();
+
+        let orders = vec![OrderSyncEntry {
+            bet_id: "bet_inc".to_string(),
+            client_order_id: ClientOrderId::from("O-INC-001"),
+            filled_qty: Decimal::new(10, 0),
+            avg_px: Decimal::new(25, 1),
+            is_closed: false,
+            trade_ids: Vec::new(),
+        }];
+
+        state.sync_from_orders(&orders);
+
+        // Stream update with sm=18 (8 more than synced 10)
+        let uo = crate::stream::messages::UnmatchedOrder {
+            id: "bet_inc".to_string(),
+            p: Decimal::new(25, 1),
+            s: Decimal::new(20, 0),
+            side: crate::common::enums::StreamingSide::Lay,
+            status: crate::common::enums::StreamingOrderStatus::Executable,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Persist),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo: Some("O-INC-001".to_string()),
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(26, 1)),
+            sm: Some(Decimal::new(18, 0)),
+            sr: None,
+            sl: None,
+            sc: None,
+            sv: None,
+            lsrc: None,
+        };
+
+        let instrument_id = InstrumentId::from("1.234567-12345-0.0.BETFAIR");
+        let result = state.fill_tracker.maybe_fill_report(
+            &uo,
+            uo.s,
+            instrument_id,
+            AccountId::from("BETFAIR-001"),
+            Currency::from("GBP"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        let fill = result.expect("should produce incremental fill of 8");
+        assert_eq!(fill.last_qty, Quantity::from("8.00"));
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_from_orders_zero_filled_not_synced() {
+        let mut state = OcmState::default();
+
+        let orders = vec![OrderSyncEntry {
+            bet_id: "bet_zero".to_string(),
+            client_order_id: ClientOrderId::from("O-ZERO-001"),
+            filled_qty: Decimal::ZERO,
+            avg_px: Decimal::ZERO,
+            is_closed: false,
+            trade_ids: Vec::new(),
+        }];
+
+        state.sync_from_orders(&orders);
+
+        // RFO should still be registered even if no fills
+        let rfo = make_customer_order_ref("O-ZERO-001");
+        assert!(state.resolve_client_order_id(Some(&rfo)).is_some());
+
+        // A stream update with sm=5 should produce a fill (not blocked by sync)
+        let uo = crate::stream::messages::UnmatchedOrder {
+            id: "bet_zero".to_string(),
+            p: Decimal::new(30, 1),
+            s: Decimal::new(10, 0),
+            side: crate::common::enums::StreamingSide::Back,
+            status: crate::common::enums::StreamingOrderStatus::Executable,
+            pt: Some(crate::common::enums::StreamingPersistenceType::Lapse),
+            ot: crate::common::enums::StreamingOrderType::Limit,
+            pd: 1617863365000,
+            bsp: None,
+            rfo: None,
+            rfs: None,
+            rc: None,
+            rac: None,
+            md: None,
+            cd: None,
+            ld: None,
+            avp: Some(Decimal::new(30, 1)),
+            sm: Some(Decimal::new(5, 0)),
+            sr: None,
+            sl: None,
+            sc: None,
+            sv: None,
+            lsrc: None,
+        };
+        let instrument_id = InstrumentId::from("1.234567-12345-0.0.BETFAIR");
+        let result = state.fill_tracker.maybe_fill_report(
+            &uo,
+            uo.s,
+            instrument_id,
+            AccountId::from("BETFAIR-001"),
+            Currency::from("GBP"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+        assert!(
+            result.is_some(),
+            "zero-filled order should not block new fills"
+        );
+    }
+
+    #[rstest]
+    fn test_ocm_state_sync_multiple_open_and_closed() {
+        let mut state = OcmState::default();
+
+        let orders = vec![
+            OrderSyncEntry {
+                bet_id: "bet_a".to_string(),
+                client_order_id: ClientOrderId::from("O-A"),
+                filled_qty: Decimal::new(5, 0),
+                avg_px: Decimal::new(20, 1),
+                is_closed: false,
+                trade_ids: Vec::new(),
+            },
+            OrderSyncEntry {
+                bet_id: "bet_b".to_string(),
+                client_order_id: ClientOrderId::from("O-B"),
+                filled_qty: Decimal::ZERO,
+                avg_px: Decimal::ZERO,
+                is_closed: true,
+                trade_ids: Vec::new(),
+            },
+            OrderSyncEntry {
+                bet_id: "bet_c".to_string(),
+                client_order_id: ClientOrderId::from("O-C"),
+                filled_qty: Decimal::new(100, 0),
+                avg_px: Decimal::new(15, 1),
+                is_closed: true,
+                trade_ids: Vec::new(),
+            },
+            OrderSyncEntry {
+                bet_id: "bet_d".to_string(),
+                client_order_id: ClientOrderId::from("O-D"),
+                filled_qty: Decimal::ZERO,
+                avg_px: Decimal::ZERO,
+                is_closed: false,
+                trade_ids: Vec::new(),
+            },
+        ];
+
+        state.sync_from_orders(&orders);
+
+        // Open orders have RFO registered
+        assert!(
+            state
+                .resolve_client_order_id(Some(&make_customer_order_ref("O-A")))
+                .is_some()
+        );
+        assert!(
+            state
+                .resolve_client_order_id(Some(&make_customer_order_ref("O-D")))
+                .is_some()
+        );
+
+        // Closed orders are terminal
+        assert!(state.terminal_orders.contains("bet_b"));
+        assert!(state.terminal_orders.contains("bet_c"));
+        assert!(!state.terminal_orders.contains("bet_a"));
+        assert!(!state.terminal_orders.contains("bet_d"));
+
+        // Closed orders do NOT get RFO registered
+        assert!(
+            state
+                .resolve_client_order_id(Some(&make_customer_order_ref("O-B")))
+                .is_none()
+        );
+    }
+
+    fn make_summary(
+        bet_id: &str,
+        market_id: &str,
+        selection_id: u64,
+        handicap: Decimal,
+        status: BetfairOrderStatus,
+        placed_date: &str,
+    ) -> CurrentOrderSummary {
+        CurrentOrderSummary {
+            bet_id: bet_id.to_string(),
+            market_id: market_id.to_string(),
+            selection_id,
+            handicap,
+            price_size: crate::http::models::PriceSize {
+                price: Decimal::new(20, 1),
+                size: Decimal::new(10, 0),
+            },
+            bsp_liability: Decimal::ZERO,
+            side: BetfairSide::Back,
+            status,
+            persistence_type: PersistenceType::Lapse,
+            order_type: BetfairOrderType::Limit,
+            placed_date: placed_date.to_string(),
+            matched_date: None,
+            average_price_matched: None,
+            size_matched: None,
+            size_remaining: Some(Decimal::new(10, 0)),
+            size_lapsed: None,
+            size_cancelled: None,
+            size_voided: None,
+            regulator_auth_code: None,
+            regulator_code: None,
+            customer_order_ref: None,
+            customer_strategy_ref: None,
+        }
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_single_executable() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![make_summary(
+            "bet_1",
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::Executable,
+            "2026-04-18T10:00:00Z",
+        )];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_1"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_single_terminal() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![make_summary(
+            "bet_1",
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::ExecutionComplete,
+            "2026-04-18T10:00:00Z",
+        )];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_1"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_replace_prefers_executable() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![
+            make_summary(
+                "bet_old",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::ExecutionComplete,
+                "2026-04-18T10:00:00Z",
+            ),
+            make_summary(
+                "bet_new",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:05:00Z",
+            ),
+        ];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_new"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_multiple_executable_prefers_most_recent() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![
+            make_summary(
+                "bet_old",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:00:00Z",
+            ),
+            make_summary(
+                "bet_new",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:05:00Z",
+            ),
+        ];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_new"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_multiple_terminal_prefers_most_recent() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![
+            make_summary(
+                "bet_old",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::ExecutionComplete,
+                "2026-04-18T10:00:00Z",
+            ),
+            make_summary(
+                "bet_new",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::ExecutionComplete,
+                "2026-04-18T10:05:00Z",
+            ),
+        ];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_new"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_foreign_only_without_vid_returns_none() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![make_summary(
+            "bet_foreign",
+            "1.999",
+            99999,
+            Decimal::ZERO,
+            BetfairOrderStatus::Executable,
+            "2026-04-18T10:00:00Z",
+        )];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert!(selected.is_none());
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_foreign_only_with_vid_match_returns_match() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![make_summary(
+            "bet_foreign",
+            "1.999",
+            99999,
+            Decimal::ZERO,
+            BetfairOrderStatus::Executable,
+            "2026-04-18T10:00:00Z",
+        )];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+        let vid = VenueOrderId::from("bet_foreign");
+
+        let selected = select_order_for_query(&orders, expected, cid, Some(vid));
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_foreign"));
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_foreign_only_vid_mismatch_returns_none() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![
+            make_summary(
+                "bet_foreign_1",
+                "1.999",
+                99999,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:00:00Z",
+            ),
+            make_summary(
+                "bet_foreign_2",
+                "1.888",
+                88888,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:05:00Z",
+            ),
+        ];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+        let vid = VenueOrderId::from("bet_unknown");
+
+        let selected = select_order_for_query(&orders, expected, cid, Some(vid));
+        assert!(selected.is_none());
+    }
+
+    #[rstest]
+    fn test_select_order_for_query_mixed_returns_matching_instrument() {
+        let cid = ClientOrderId::from("O-001");
+        let orders = vec![
+            make_summary(
+                "bet_foreign",
+                "1.999",
+                99999,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:05:00Z",
+            ),
+            make_summary(
+                "bet_match",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::ExecutionComplete,
+                "2026-04-18T10:00:00Z",
+            ),
+        ];
+        let expected = make_instrument_id("1.100", 12345, Decimal::ZERO);
+
+        let selected = select_order_for_query(&orders, expected, cid, None);
+        assert_eq!(selected.map(|o| o.bet_id.as_str()), Some("bet_match"));
+    }
+
+    #[rstest]
+    fn test_extend_unique_filters_duplicates() {
+        let mut candidates: Vec<CurrentOrderSummary> = Vec::new();
+        let mut seen: AHashSet<String> = AHashSet::new();
+
+        let orders = vec![
+            make_summary(
+                "bet_1",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:00:00Z",
+            ),
+            make_summary(
+                "bet_1",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:01:00Z",
+            ),
+            make_summary(
+                "bet_2",
+                "1.100",
+                12345,
+                Decimal::ZERO,
+                BetfairOrderStatus::Executable,
+                "2026-04-18T10:02:00Z",
+            ),
+        ];
+
+        extend_unique(&mut candidates, &mut seen, orders);
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].bet_id, "bet_1");
+        assert_eq!(candidates[0].placed_date, "2026-04-18T10:00:00Z");
+        assert_eq!(candidates[1].bet_id, "bet_2");
+        assert!(seen.contains("bet_1"));
+        assert!(seen.contains("bet_2"));
+    }
+
+    #[rstest]
+    fn test_extend_unique_skips_already_seen() {
+        let mut candidates: Vec<CurrentOrderSummary> = vec![make_summary(
+            "bet_1",
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::Executable,
+            "2026-04-18T10:00:00Z",
+        )];
+        let mut seen: AHashSet<String> = AHashSet::new();
+        seen.insert("bet_1".to_string());
+
+        let orders = vec![make_summary(
+            "bet_1",
+            "1.100",
+            12345,
+            Decimal::ZERO,
+            BetfairOrderStatus::Executable,
+            "2026-04-18T10:05:00Z",
+        )];
+
+        extend_unique(&mut candidates, &mut seen, orders);
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].placed_date, "2026-04-18T10:00:00Z");
+    }
+
+    #[rstest]
+    fn test_list_current_orders_filter_bet_id_sets_only_bet_ids() {
+        let params = list_current_orders_filter_bet_id("bet_abc".to_string());
+
+        assert_eq!(
+            params.bet_ids.as_deref(),
+            Some(&["bet_abc".to_string()][..])
+        );
+        assert!(params.customer_order_refs.is_none());
+        assert!(params.market_ids.is_none());
+        assert!(params.order_projection.is_none());
+        assert!(params.customer_strategy_refs.is_none());
+        assert!(params.date_range.is_none());
+        assert!(params.order_by.is_none());
+        assert!(params.sort_dir.is_none());
+        assert!(params.from_record.is_none());
+        assert!(params.record_count.is_none());
+    }
+
+    #[rstest]
+    fn test_list_current_orders_filter_ref_sets_only_customer_order_refs() {
+        let params = list_current_orders_filter_ref("rfo_abc".to_string());
+
+        assert_eq!(
+            params.customer_order_refs.as_deref(),
+            Some(&["rfo_abc".to_string()][..])
+        );
+        assert!(params.bet_ids.is_none());
+        assert!(params.market_ids.is_none());
+        assert!(params.order_projection.is_none());
+        assert!(params.customer_strategy_refs.is_none());
+        assert!(params.date_range.is_none());
+        assert!(params.order_by.is_none());
+        assert!(params.sort_dir.is_none());
+        assert!(params.from_record.is_none());
+        assert!(params.record_count.is_none());
+    }
+}

@@ -1,0 +1,1163 @@
+// -------------------------------------------------------------------------------------------------
+//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  https://nautechsystems.io
+//
+//  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
+//  You may not use this file except in compliance with the License.
+//  You may obtain a copy of the License at https://www.gnu.org/licenses/lgpl-3.0.en.html
+//
+//  Unless required by applicable law or agreed to in writing, software
+//  distributed under the License is distributed on an "AS IS" BASIS,
+//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+//  See the License for the specific language governing permissions and
+//  limitations under the License.
+// -------------------------------------------------------------------------------------------------
+
+use std::{
+    cell::{Cell, Ref, RefCell},
+    fmt::Debug,
+    rc::Rc,
+    time::Duration,
+};
+
+use nautilus_common::{
+    cache::{Cache, CacheConfig, database::CacheDatabaseAdapter},
+    clock::Clock,
+    component::Component,
+    enums::{ComponentState, Environment},
+    logging::{
+        arm_shutdown_on_error, disarm_shutdown_on_error, headers, init_logging,
+        logger::{LogGuard, LoggerConfig},
+        try_drain_shutdown_on_error_trigger,
+    },
+    messages::system::ShutdownSystem,
+    msgbus::{
+        self, MessageBus, MessagingSwitchboard, ShareableMessageHandler, get_message_bus,
+        set_message_bus,
+    },
+};
+use nautilus_core::{UUID4, UnixNanos};
+use nautilus_data::engine::DataEngine;
+use nautilus_execution::{
+    engine::ExecutionEngine,
+    order_emulator::{adapter::OrderEmulatorAdapter, emulator::OrderEmulator},
+};
+use nautilus_model::identifiers::{ClientId, TraderId};
+use nautilus_portfolio::portfolio::Portfolio;
+use nautilus_risk::engine::RiskEngine;
+use ustr::Ustr;
+
+use crate::{
+    builder::NautilusKernelBuilder,
+    clock_factory::ClockFactory,
+    config::NautilusKernelConfig,
+    event_store::{EventStoreFactory, KernelEventStore, RegisteredComponents},
+    trader::Trader,
+};
+
+/// Core Nautilus system kernel.
+///
+/// Orchestrates data and execution engines, cache, clock, and messaging across environments.
+#[derive(Debug)]
+pub struct NautilusKernel {
+    /// The kernel name (for logging and identification).
+    pub name: String,
+    /// The unique instance identifier for this kernel.
+    pub instance_id: UUID4,
+    /// The machine identifier (hostname or similar).
+    pub machine_id: String,
+    /// The kernel configuration.
+    pub config: Box<dyn NautilusKernelConfig>,
+    /// The shared in-memory cache.
+    pub cache: Rc<RefCell<Cache>>,
+    /// The clock driving the kernel.
+    pub clock: Rc<RefCell<dyn Clock>>,
+    /// The portfolio manager.
+    pub portfolio: Rc<RefCell<Portfolio>>,
+    /// Guard for the logging subsystem (keeps logger thread alive).
+    pub log_guard: LogGuard,
+    /// The data engine instance.
+    pub data_engine: Rc<RefCell<DataEngine>>,
+    /// The risk engine instance.
+    pub risk_engine: Rc<RefCell<RiskEngine>>,
+    /// The execution engine instance.
+    pub exec_engine: Rc<RefCell<ExecutionEngine>>,
+    /// The order emulator for handling emulated orders.
+    pub order_emulator: OrderEmulatorAdapter,
+    /// The trader component (shared for [`Controller`](crate::controller::Controller) access).
+    pub trader: Rc<RefCell<Trader>>,
+    /// The UNIX timestamp (nanoseconds) when the kernel was created.
+    pub ts_created: UnixNanos,
+    /// The UNIX timestamp (nanoseconds) when the kernel was last started.
+    pub ts_started: Option<UnixNanos>,
+    /// The UNIX timestamp (nanoseconds) when the kernel was last shutdown.
+    pub ts_shutdown: Option<UnixNanos>,
+    shutdown_requested: Rc<Cell<bool>>,
+    event_store: Option<Box<dyn KernelEventStore>>,
+    event_store_replay: bool,
+}
+
+/// Optional construction-time dependencies for [`NautilusKernel`].
+#[derive(Default)]
+pub struct NautilusKernelDependencies {
+    clock_factory: Option<ClockFactory>,
+    cache_database: Option<Box<dyn CacheDatabaseAdapter>>,
+    event_store_factory: Option<EventStoreFactory>,
+}
+
+impl Debug for NautilusKernelDependencies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(NautilusKernelDependencies))
+            .field("clock_factory", &self.clock_factory.is_some())
+            .field("cache_database", &self.cache_database.is_some())
+            .field("event_store_factory", &self.event_store_factory.is_some())
+            .finish()
+    }
+}
+
+impl NautilusKernelDependencies {
+    /// Add a clock factory.
+    #[must_use]
+    pub fn with_clock_factory(mut self, clock_factory: Option<ClockFactory>) -> Self {
+        self.clock_factory = clock_factory;
+        self
+    }
+
+    /// Add a cache database adapter.
+    #[must_use]
+    pub fn with_cache_database(
+        mut self,
+        cache_database: Option<Box<dyn CacheDatabaseAdapter>>,
+    ) -> Self {
+        self.cache_database = cache_database;
+        self
+    }
+
+    /// Add an event-store factory.
+    #[must_use]
+    pub fn with_event_store_factory(
+        mut self,
+        event_store_factory: Option<EventStoreFactory>,
+    ) -> Self {
+        self.event_store_factory = event_store_factory;
+        self
+    }
+}
+
+impl NautilusKernel {
+    /// Create a new [`NautilusKernelBuilder`] for fluent configuration.
+    #[must_use]
+    pub const fn builder(
+        name: String,
+        trader_id: TraderId,
+        environment: Environment,
+    ) -> NautilusKernelBuilder {
+        NautilusKernelBuilder::new(name, trader_id, environment)
+    }
+
+    /// Create a new [`NautilusKernel`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel fails to initialize.
+    pub fn new<T: NautilusKernelConfig + 'static>(name: String, config: T) -> anyhow::Result<Self> {
+        Self::new_with(name, config, None, None)
+    }
+
+    /// Create a new [`NautilusKernel`] instance with an injected cache database adapter.
+    ///
+    /// The adapter is passed straight to [`Cache::new`] so the kernel can restore
+    /// generic cache state (including snapshot blobs anchored by the event store) from
+    /// the durable backing store on startup, without an external caller pre-seeding the
+    /// in-memory cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel fails to initialize.
+    pub fn new_with_cache_database<T: NautilusKernelConfig + 'static>(
+        name: String,
+        config: T,
+        cache_database: Option<Box<dyn CacheDatabaseAdapter>>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with(name, config, cache_database, None)
+    }
+
+    /// Create a new [`NautilusKernel`] instance with optional cache database and event store
+    /// injections.
+    ///
+    /// The cache adapter is passed to [`Cache::new`]; the event-store factory is invoked
+    /// with the kernel's clock so the resulting [`KernelEventStore`] implementation shares
+    /// the same time source the kernel uses to stamp `RunStarted`/`RunEnded` and any
+    /// drop-seal fallback timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel fails to initialize or the event-store factory fails.
+    pub fn new_with<T: NautilusKernelConfig + 'static>(
+        name: String,
+        config: T,
+        cache_database: Option<Box<dyn CacheDatabaseAdapter>>,
+        event_store_factory: Option<EventStoreFactory>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_dependencies(
+            name,
+            config,
+            NautilusKernelDependencies::default()
+                .with_cache_database(cache_database)
+                .with_event_store_factory(event_store_factory),
+        )
+    }
+
+    /// Create a new [`NautilusKernel`] instance with construction-time dependencies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel fails to initialize or an injected factory fails.
+    pub fn new_with_dependencies<T: NautilusKernelConfig + 'static>(
+        name: String,
+        config: T,
+        dependencies: NautilusKernelDependencies,
+    ) -> anyhow::Result<Self> {
+        let NautilusKernelDependencies {
+            clock_factory,
+            cache_database,
+            event_store_factory,
+        } = dependencies;
+        let instance_id = config.instance_id().unwrap_or_default();
+        let machine_id = Self::determine_machine_id()?;
+
+        let logger_config = config.logging();
+        let log_guard = Self::initialize_logging(config.trader_id(), instance_id, logger_config)?;
+        headers::log_header(
+            config.trader_id(),
+            &machine_id,
+            instance_id,
+            Ustr::from(&name),
+        );
+
+        log::info!("Building system kernel");
+
+        let clock_factory =
+            clock_factory.unwrap_or_else(|| ClockFactory::for_environment(config.environment()));
+        let clock = clock_factory.clock();
+        let event_store = match event_store_factory {
+            Some(factory) => Some(factory(instance_id, clock.clone())?),
+            None => None,
+        };
+        let cache = Self::initialize_cache(config.cache(), cache_database);
+
+        let msgbus = Rc::new(RefCell::new(MessageBus::new(
+            config.trader_id(),
+            instance_id,
+            Some(name.clone()),
+            None,
+        )));
+        set_message_bus(msgbus);
+
+        if let Some(config) = config.msgbus()
+            && let Some(filter) = config.types_filter
+        {
+            get_message_bus().borrow_mut().set_types_filter(filter);
+        }
+
+        let portfolio = Rc::new(RefCell::new(Portfolio::new(
+            clock.clone(),
+            cache.clone(),
+            config.portfolio(),
+        )));
+
+        let risk_engine = RiskEngine::new(
+            config.risk_engine().unwrap_or_default(),
+            portfolio.borrow().clone_shallow(),
+            clock.clone(),
+            cache.clone(),
+        );
+        let risk_engine = Rc::new(RefCell::new(risk_engine));
+
+        let exec_engine = ExecutionEngine::new(clock.clone(), cache.clone(), config.exec_engine());
+        let exec_engine = Rc::new(RefCell::new(exec_engine));
+
+        let order_emulator = OrderEmulatorAdapter::new(clock.clone(), cache.clone());
+
+        let data_engine = DataEngine::new(clock.clone(), cache.clone(), config.data_engine());
+        let data_engine = Rc::new(RefCell::new(data_engine));
+
+        DataEngine::register_msgbus_handlers(&data_engine);
+        RiskEngine::register_msgbus_handlers(&risk_engine);
+        ExecutionEngine::register_msgbus_handlers(&exec_engine);
+        OrderEmulator::register_msgbus_handlers(&order_emulator.emulator());
+
+        let shutdown_requested = Rc::new(Cell::new(false));
+        Self::register_shutdown_handler(config.trader_id(), shutdown_requested.clone());
+
+        let trader = Rc::new(RefCell::new(Trader::new(
+            config.trader_id(),
+            instance_id,
+            config.environment(),
+            clock_factory,
+            cache.clone(),
+            portfolio.clone(),
+        )));
+
+        let ts_created = clock.borrow().timestamp_ns();
+
+        Ok(Self {
+            name,
+            instance_id,
+            machine_id,
+            event_store,
+            config: Box::new(config),
+            cache,
+            clock,
+            portfolio,
+            log_guard,
+            data_engine,
+            risk_engine,
+            exec_engine,
+            order_emulator,
+            trader,
+            ts_created,
+            ts_started: None,
+            ts_shutdown: None,
+            shutdown_requested,
+            event_store_replay: false,
+        })
+    }
+
+    fn register_shutdown_handler(trader_id: TraderId, shutdown_requested: Rc<Cell<bool>>) {
+        let handler = ShareableMessageHandler::from_typed(move |cmd: &ShutdownSystem| {
+            if cmd.trader_id != trader_id {
+                log::warn!("Received {cmd} not for this trader {trader_id}, ignoring");
+                return;
+            }
+
+            if shutdown_requested.get() {
+                log::debug!("Shutdown already requested, ignoring {cmd}");
+                return;
+            }
+
+            log::info!("Received {cmd}, requesting shutdown");
+            shutdown_requested.set(true);
+        });
+        let topic = MessagingSwitchboard::shutdown_system_topic();
+        msgbus::subscribe_any(topic.into(), handler, None);
+    }
+
+    fn determine_machine_id() -> anyhow::Result<String> {
+        sysinfo::System::host_name().ok_or_else(|| anyhow::anyhow!("Failed to determine hostname"))
+    }
+
+    fn initialize_logging(
+        trader_id: TraderId,
+        instance_id: UUID4,
+        config: LoggerConfig,
+    ) -> anyhow::Result<LogGuard> {
+        #[cfg(feature = "tracing-bridge")]
+        let use_tracing = config.use_tracing;
+
+        let file_config = config.file_config.clone().unwrap_or_default();
+        let log_guard = match init_logging(trader_id, instance_id, config, file_config) {
+            Ok(guard) => guard,
+            Err(e) => {
+                // Only recover from SetLoggerError (logger already registered).
+                // This is common in tests where multiple kernels are created and
+                // the log crate's global logger persists after LogGuard teardown.
+                // Any other error (e.g. thread spawn failure) is propagated.
+                if e.downcast_ref::<log::SetLoggerError>().is_some() {
+                    if let Some(guard) = LogGuard::new() {
+                        guard
+                    } else {
+                        return Err(e.context(
+                            "A non-Nautilus logger is already registered; \
+                             cannot initialize Nautilus logging",
+                        ));
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+
+        // Initialize tracing subscriber if enabled (idempotent)
+        #[cfg(feature = "tracing-bridge")]
+        if use_tracing && !nautilus_common::logging::bridge::tracing_is_initialized() {
+            nautilus_common::logging::bridge::init_tracing()?;
+        }
+
+        Ok(log_guard)
+    }
+
+    fn initialize_cache(
+        cache_config: Option<CacheConfig>,
+        cache_database: Option<Box<dyn CacheDatabaseAdapter>>,
+    ) -> Rc<RefCell<Cache>> {
+        let cache_config = cache_config.unwrap_or_default();
+        let cache = Cache::new(Some(cache_config), cache_database);
+
+        Rc::new(RefCell::new(cache))
+    }
+
+    fn cancel_timers(&self) {
+        self.clock.borrow_mut().cancel_timers();
+    }
+
+    #[must_use]
+    pub fn generate_timestamp_ns(&self) -> UnixNanos {
+        self.clock.borrow().timestamp_ns()
+    }
+
+    /// Returns the kernel's environment context (Backtest, Sandbox, Live).
+    #[must_use]
+    pub fn environment(&self) -> Environment {
+        self.config.environment()
+    }
+
+    /// Returns the kernel's name.
+    #[must_use]
+    pub const fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Returns the kernel's trader ID.
+    #[must_use]
+    pub fn trader_id(&self) -> TraderId {
+        self.config.trader_id()
+    }
+
+    /// Returns the kernel's machine ID.
+    #[must_use]
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    /// Returns the kernel's instance ID.
+    #[must_use]
+    pub const fn instance_id(&self) -> UUID4 {
+        self.instance_id
+    }
+
+    /// Returns the delay after stopping the node to await residual events before final shutdown.
+    #[must_use]
+    pub fn delay_post_stop(&self) -> Duration {
+        self.config.delay_post_stop()
+    }
+
+    /// Returns the UNIX timestamp (ns) when the kernel was created.
+    #[must_use]
+    pub const fn ts_created(&self) -> UnixNanos {
+        self.ts_created
+    }
+
+    /// Returns the UNIX timestamp (ns) when the kernel was last started.
+    #[must_use]
+    pub const fn ts_started(&self) -> Option<UnixNanos> {
+        self.ts_started
+    }
+
+    /// Returns the UNIX timestamp (ns) when the kernel was last shutdown.
+    #[must_use]
+    pub const fn ts_shutdown(&self) -> Option<UnixNanos> {
+        self.ts_shutdown
+    }
+
+    /// Returns `true` if shutdown has been requested.
+    ///
+    /// Drains pending shutdown-on-error logs before checking the kernel flag.
+    #[must_use]
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.drain_shutdown_on_error_trigger();
+        self.shutdown_requested.get()
+    }
+
+    /// Clears the shutdown flag.
+    ///
+    /// Call this before starting a fresh run so a prior `ShutdownSystem`
+    /// command does not abort it.
+    pub fn reset_shutdown_flag(&self) {
+        self.shutdown_requested.set(false);
+    }
+
+    /// Returns a shared handle to the shutdown flag for async runtimes
+    /// that need to poll it outside the kernel's direct borrow.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> Rc<Cell<bool>> {
+        self.shutdown_requested.clone()
+    }
+
+    fn drain_shutdown_on_error_trigger(&self) {
+        try_drain_shutdown_on_error_trigger(|trigger| {
+            let command = ShutdownSystem::new(
+                self.config.trader_id(),
+                trigger.component,
+                Some(format!(
+                    "Error log received from {}: {}",
+                    trigger.component, trigger.message
+                )),
+                UUID4::new(),
+                trigger.timestamp,
+                None,
+            );
+
+            msgbus::try_publish_any(
+                MessagingSwitchboard::shutdown_system_topic(),
+                command.as_any(),
+            )
+        });
+    }
+
+    /// Returns whether the kernel has been configured to load state.
+    #[must_use]
+    pub fn load_state(&self) -> bool {
+        self.config.load_state()
+    }
+
+    /// Returns whether the kernel has been configured to save state.
+    #[must_use]
+    pub fn save_state(&self) -> bool {
+        self.config.save_state()
+    }
+
+    /// Returns the kernel's clock.
+    #[must_use]
+    pub fn clock(&self) -> Rc<RefCell<dyn Clock>> {
+        self.clock.clone()
+    }
+
+    /// Returns the kernel's cache.
+    #[must_use]
+    pub fn cache(&self) -> Rc<RefCell<Cache>> {
+        self.cache.clone()
+    }
+
+    /// Returns the kernel's portfolio.
+    #[must_use]
+    pub fn portfolio(&self) -> Ref<'_, Portfolio> {
+        self.portfolio.borrow()
+    }
+
+    /// Returns the kernel's data engine.
+    #[must_use]
+    pub fn data_engine(&self) -> Ref<'_, DataEngine> {
+        self.data_engine.borrow()
+    }
+
+    /// Returns the kernel's risk engine.
+    #[must_use]
+    pub const fn risk_engine(&self) -> &Rc<RefCell<RiskEngine>> {
+        &self.risk_engine
+    }
+
+    /// Returns the kernel's execution engine.
+    #[must_use]
+    pub const fn exec_engine(&self) -> &Rc<RefCell<ExecutionEngine>> {
+        &self.exec_engine
+    }
+
+    /// Returns the kernel's trader (shared reference).
+    #[must_use]
+    pub fn trader(&self) -> &Rc<RefCell<Trader>> {
+        &self.trader
+    }
+
+    /// Starts the Nautilus system kernel synchronously (for backtest use).
+    pub fn start(&mut self) {
+        arm_shutdown_on_error(self.config.shutdown_on_error());
+        log::info!("Starting");
+
+        self.event_store_replay = false;
+
+        if let Some(event_store) = self.event_store.as_deref_mut() {
+            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
+
+            let components = Self::collect_registered_components(&self.trader);
+            let environment = self.config.environment();
+            let event_store_replay_configured = event_store.is_event_store_replay_configured();
+
+            if event_store_replay_configured && !self.config.load_state() {
+                log::error!("Event-store replay requires load_state=true");
+                return;
+            }
+
+            if self.config.load_state()
+                && let Err(e) =
+                    event_store.restore_parent_cache(self.instance_id, &mut self.cache.borrow_mut())
+            {
+                log::error!("Failed to restore cache from event-store replay source: {e}");
+                return;
+            }
+
+            if let Err(e) = event_store.open(self.instance_id, &components, environment) {
+                log::error!("Failed to open event-store run: {e}");
+                return;
+            }
+
+            let anchorer = event_store.snapshot_anchorer();
+            self.exec_engine
+                .borrow_mut()
+                .set_snapshot_anchorer(anchorer);
+            self.event_store_replay = event_store_replay_configured;
+        }
+
+        if self.event_store_replay {
+            log::info!(
+                "Event-store replay loaded; skipping engines, clients, trader startup, and live reconciliation",
+            );
+            self.ts_started = Some(self.clock.borrow().timestamp_ns());
+            log::info!("Started");
+            return;
+        }
+
+        self.start_engines();
+
+        log::info!("Initializing trader");
+        if let Err(e) = self.trader.borrow_mut().initialize() {
+            log::error!("Error initializing trader: {e:?}");
+            return;
+        }
+
+        // Execution and data clients are started by their engines via `start_engines` above
+
+        self.ts_started = Some(self.clock.borrow().timestamp_ns());
+        log::info!("Started");
+    }
+
+    fn collect_registered_components(trader: &Rc<RefCell<Trader>>) -> RegisteredComponents {
+        let trader = trader.borrow();
+        let mut components = RegisteredComponents::default();
+        for actor_id in trader.actor_ids() {
+            components
+                .actors
+                .insert(actor_id.to_string(), String::new());
+        }
+
+        for strategy_id in trader.strategy_ids() {
+            components
+                .strategies
+                .insert(strategy_id.to_string(), String::new());
+        }
+
+        for algo_id in trader.exec_algorithm_ids() {
+            components
+                .algorithms
+                .insert(algo_id.to_string(), String::new());
+        }
+        components
+    }
+
+    /// Starts the Nautilus system kernel asynchronously.
+    #[expect(
+        clippy::unused_async,
+        reason = "keeps the public async kernel API shape stable"
+    )]
+    pub async fn start_async(&mut self) {
+        self.start();
+    }
+
+    /// Starts the trader (strategies and actors).
+    ///
+    /// This should be called after clients are connected and instruments are cached.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trader or a registered component fails to start. A failed partial
+    /// start is stopped immediately before the error is returned.
+    pub fn start_trader(&mut self) -> anyhow::Result<()> {
+        log::info!("Starting trader...");
+        self.order_emulator.start();
+
+        if let Err(start_err) = Trader::start_with_component_callbacks(&self.trader) {
+            let stop_result = self.stop_trader_after_start_failure();
+            self.order_emulator.stop();
+
+            return match stop_result {
+                Ok(()) => Err(start_err),
+                Err(stop_err) => anyhow::bail!(
+                    "Failed to start trader: {start_err}; failed to stop partial trader start: \
+                     {stop_err}"
+                ),
+            };
+        }
+
+        log::info!("Trader started");
+        Ok(())
+    }
+
+    /// Stops the trader and its registered components.
+    ///
+    /// This method initiates a graceful shutdown of trading components (strategies, actors)
+    /// which may trigger residual events such as order cancellations. The caller should
+    /// continue processing events after calling this method to handle these residual events.
+    pub fn stop_trader(&mut self) {
+        disarm_shutdown_on_error();
+
+        if !self.trader.borrow().is_running() {
+            return;
+        }
+
+        log::info!("Stopping trader...");
+
+        if let Err(e) = self.trader.borrow_mut().stop() {
+            log::error!("Error stopping trader: {e}");
+        }
+    }
+
+    /// Stops a partially started trader without deferring managed strategy shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any active trader component cannot be stopped.
+    pub fn stop_trader_after_start_failure(&mut self) -> anyhow::Result<()> {
+        disarm_shutdown_on_error();
+
+        if !matches!(
+            self.trader.borrow().state(),
+            ComponentState::Starting | ComponentState::Running
+        ) {
+            return Ok(());
+        }
+
+        log::info!("Stopping trader immediately...");
+        self.trader.borrow_mut().stop_after_start_failure()
+    }
+
+    /// Finalizes the kernel shutdown after the grace period.
+    ///
+    /// This method should be called after the residual events grace period has elapsed
+    /// and all remaining events have been processed. It disconnects clients and stops engines.
+    #[expect(
+        clippy::unused_async,
+        reason = "keeps the public async kernel API shape stable"
+    )]
+    pub async fn finalize_stop(&mut self) {
+        disarm_shutdown_on_error();
+
+        // Execution and data clients are stopped by their engines via `stop_engines` below
+
+        self.portfolio.borrow_mut().finalize_equity_curve();
+        self.stop_engines();
+        self.cancel_timers();
+
+        let ts_shutdown = self.clock.borrow().timestamp_ns();
+
+        if let Some(event_store) = self.event_store.as_deref_mut() {
+            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
+            event_store.seal(ts_shutdown);
+        }
+        self.ts_shutdown = Some(ts_shutdown);
+        log::info!("Stopped");
+    }
+
+    /// Returns the kernel-managed event-store integration, when one was injected.
+    ///
+    /// Callers wire an implementation through
+    /// [`NautilusKernelBuilder::with_event_store`](crate::builder::NautilusKernelBuilder::with_event_store);
+    /// without an injected adapter this returns `None`.
+    #[must_use]
+    pub fn event_store(&self) -> Option<&dyn KernelEventStore> {
+        self.event_store.as_deref()
+    }
+
+    /// Returns whether the event-store integration is running an event-store replay start.
+    #[must_use]
+    pub fn is_event_store_replay(&self) -> bool {
+        self.event_store_replay
+    }
+
+    /// Returns whether the event-store integration is configured for an event-store replay start.
+    #[must_use]
+    pub fn is_event_store_replay_configured(&self) -> bool {
+        self.event_store
+            .as_deref()
+            .is_some_and(KernelEventStore::is_event_store_replay_configured)
+    }
+
+    /// Resets the Nautilus system kernel to its initial state.
+    pub fn reset(&mut self) {
+        disarm_shutdown_on_error();
+        log::info!("Resetting");
+
+        if let Err(e) = self.trader.borrow_mut().reset() {
+            log::error!("Error resetting trader: {e:?}");
+        }
+
+        self.data_engine.borrow_mut().reset();
+        self.exec_engine.borrow_mut().reset();
+        self.risk_engine.borrow_mut().reset();
+        self.order_emulator.reset();
+        self.portfolio.borrow_mut().reset();
+
+        self.ts_started = None;
+        self.ts_shutdown = None;
+
+        log::info!("Reset");
+    }
+
+    /// Disposes of the Nautilus system kernel, releasing resources.
+    pub fn dispose(&mut self) {
+        disarm_shutdown_on_error();
+        log::info!("Disposing");
+
+        {
+            let mut trader = self.trader.borrow_mut();
+            if trader.state() == ComponentState::PreInitialized
+                && let Err(e) = trader.initialize()
+            {
+                log::error!("Error initializing trader for disposal: {e:?}");
+            }
+
+            if !trader.is_disposed()
+                && let Err(e) = trader.dispose()
+            {
+                log::error!("Error disposing trader: {e:?}");
+            }
+        }
+
+        self.stop_engines();
+        self.portfolio.borrow_mut().reset();
+        self.cancel_timers();
+
+        // BacktestEngine::end() does not call finalize_stop, so dispose() seals the
+        // run for non-streaming backtests. finalize_stop (live) consumes the session
+        // first; this call is then a no-op. Callers that skip dispose entirely fall
+        // back to the event-store implementation's Drop.
+        if let Some(event_store) = self.event_store.as_deref_mut() {
+            self.exec_engine.borrow_mut().set_snapshot_anchorer(None);
+            let ts_dispose = self.clock.borrow().timestamp_ns();
+            event_store.seal(ts_dispose);
+        }
+
+        self.data_engine.borrow_mut().dispose();
+        self.exec_engine.borrow_mut().dispose();
+        self.risk_engine.borrow_mut().dispose();
+        self.order_emulator.dispose();
+        self.cache.borrow_mut().dispose();
+        get_message_bus().borrow_mut().dispose();
+
+        log::info!("Disposed");
+    }
+
+    /// Starts all engine components.
+    fn start_engines(&self) {
+        self.data_engine.borrow_mut().start();
+        self.exec_engine.borrow_mut().start();
+        self.risk_engine.borrow_mut().start();
+    }
+
+    /// Stops all engine components.
+    fn stop_engines(&self) {
+        self.data_engine.borrow_mut().stop();
+        self.exec_engine.borrow_mut().stop();
+        self.risk_engine.borrow_mut().stop();
+        self.order_emulator.stop();
+    }
+
+    /// Connects data engine clients.
+    ///
+    /// Data clients are connected first so that instruments are published
+    /// and can be drained into the cache before execution clients connect.
+    #[expect(clippy::await_holding_refcell_ref)] // Single-threaded runtime, intentional design
+    pub async fn connect_data_clients(&mut self) {
+        log::info!("Connecting data clients...");
+        self.data_engine.borrow_mut().connect().await;
+    }
+
+    /// Connects execution engine clients.
+    ///
+    /// Must be called after data clients are connected and instrument events
+    /// have been drained into the cache, so execution clients can load instruments.
+    #[expect(clippy::await_holding_refcell_ref)] // Single-threaded runtime, intentional design
+    pub async fn connect_exec_clients(&mut self) {
+        log::info!("Connecting execution clients...");
+        self.exec_engine.borrow_mut().connect().await;
+    }
+
+    /// Disconnects all engine clients.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any client fails to disconnect.
+    #[expect(clippy::await_holding_refcell_ref)] // Single-threaded runtime, intentional design
+    pub async fn disconnect_clients(&mut self) -> anyhow::Result<()> {
+        log::info!("Disconnecting clients...");
+        let mut data_engine = self.data_engine.borrow_mut();
+        let mut exec_engine = self.exec_engine.borrow_mut();
+        let (data_result, exec_result) =
+            futures::join!(data_engine.disconnect(), exec_engine.disconnect());
+
+        match (data_result, exec_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(data_err), Ok(())) => Err(data_err),
+            (Ok(()), Err(exec_err)) => Err(exec_err),
+            (Err(data_err), Err(exec_err)) => anyhow::bail!(
+                "Failed to disconnect data clients: {data_err}; failed to disconnect execution \
+                 clients: {exec_err}"
+            ),
+        }
+    }
+
+    /// Returns `true` if all engine clients are connected.
+    #[must_use]
+    pub fn check_engines_connected(&self) -> bool {
+        self.data_engine.borrow().check_connected() && self.exec_engine.borrow().check_connected()
+    }
+
+    /// Returns `true` if all engine clients are disconnected.
+    #[must_use]
+    pub fn check_engines_disconnected(&self) -> bool {
+        self.data_engine.borrow().check_disconnected()
+            && self.exec_engine.borrow().check_disconnected()
+    }
+
+    /// Returns connection status for all data clients.
+    #[must_use]
+    pub fn data_client_connection_status(&self) -> Vec<(ClientId, bool)> {
+        self.data_engine.borrow().client_connection_status()
+    }
+
+    /// Returns connection status for all execution clients.
+    #[must_use]
+    pub fn exec_client_connection_status(&self) -> Vec<(ClientId, bool)> {
+        self.exec_engine.borrow().client_connection_status()
+    }
+}
+
+#[cfg(all(test, feature = "python"))]
+mod tests {
+    use nautilus_common::messages::system::ShutdownSystem;
+    use nautilus_core::UUID4;
+    use rstest::*;
+    use ustr::Ustr;
+
+    use super::*;
+    use crate::builder::NautilusKernelBuilder;
+
+    #[rstest]
+    fn test_shutdown_system_sets_kernel_flag() {
+        let kernel = NautilusKernelBuilder::default().build().unwrap();
+        assert!(!kernel.is_shutdown_requested());
+
+        let command = ShutdownSystem::new(
+            kernel.trader_id(),
+            Ustr::from("TestComponent"),
+            Some("unit test".to_string()),
+            UUID4::new(),
+            kernel.generate_timestamp_ns(),
+            None, // correlation_id
+        );
+
+        msgbus::publish_any(
+            MessagingSwitchboard::shutdown_system_topic(),
+            command.as_any(),
+        );
+        assert!(kernel.is_shutdown_requested());
+
+        kernel.reset_shutdown_flag();
+        assert!(!kernel.is_shutdown_requested());
+    }
+
+    #[rstest]
+    fn test_shutdown_system_idempotent() {
+        let kernel = NautilusKernelBuilder::default().build().unwrap();
+
+        let make_cmd = || {
+            ShutdownSystem::new(
+                kernel.trader_id(),
+                Ustr::from("TestComponent"),
+                None,
+                UUID4::new(),
+                kernel.generate_timestamp_ns(),
+                None, // correlation_id
+            )
+        };
+
+        let topic = MessagingSwitchboard::shutdown_system_topic();
+        msgbus::publish_any(topic, make_cmd().as_any());
+        assert!(kernel.is_shutdown_requested());
+
+        msgbus::publish_any(topic, make_cmd().as_any());
+        assert!(kernel.is_shutdown_requested());
+
+        kernel.reset_shutdown_flag();
+        assert!(!kernel.is_shutdown_requested());
+
+        msgbus::publish_any(topic, make_cmd().as_any());
+        assert!(kernel.is_shutdown_requested());
+    }
+
+    #[rstest]
+    fn test_shutdown_system_ignores_other_trader() {
+        let kernel = NautilusKernelBuilder::default().build().unwrap();
+
+        let command = ShutdownSystem::new(
+            TraderId::from("OTHER-TRADER"),
+            Ustr::from("TestComponent"),
+            None,
+            UUID4::new(),
+            kernel.generate_timestamp_ns(),
+            None, // correlation_id
+        );
+
+        msgbus::publish_any(
+            MessagingSwitchboard::shutdown_system_topic(),
+            command.as_any(),
+        );
+        assert!(!kernel.is_shutdown_requested());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use nautilus_common::{
+        messages::data::{DataCommand, SubscribeCommand, UnsubscribeCommand},
+        msgbus::stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
+    };
+    use nautilus_model::{
+        enums::{OrderSide, OrderStatus, OrderType, TriggerType},
+        identifiers::ClientOrderId,
+        instruments::{
+            CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt,
+        },
+        orders::{Order, OrderAny, OrderTestBuilder},
+        types::{Price, Quantity},
+    };
+    use rstest::rstest;
+    use ustr::Ustr;
+
+    use super::*;
+    use crate::builder::NautilusKernelBuilder;
+
+    fn create_stop_market_order(instrument: &CryptoPerpetual, client_order_id: &str) -> OrderAny {
+        OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from(client_order_id))
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build()
+    }
+
+    fn register_data_command_handler(id: &str) -> TypedIntoMessageSavingHandler<DataCommand> {
+        let (handler, saving_handler) =
+            get_typed_into_message_saving_handler::<DataCommand>(Some(Ustr::from(id)));
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_queue_execute(),
+            handler,
+        );
+        saving_handler
+    }
+
+    #[rstest]
+    fn test_start_trader_starts_order_emulator_for_cached_emulated_orders() {
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let data_commands = register_data_command_handler("DataEngine.queue_execute.kernel_start");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let first_order = create_stop_market_order(&instrument, "O-KERNEL-001");
+        let second_order = create_stop_market_order(&instrument, "O-KERNEL-002");
+        let first_client_order_id = first_order.client_order_id();
+        let second_client_order_id = second_order.client_order_id();
+        kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        kernel
+            .cache
+            .borrow_mut()
+            .add_order(first_order, None, None, false)
+            .unwrap();
+        kernel
+            .cache
+            .borrow_mut()
+            .add_order(second_order, None, None, false)
+            .unwrap();
+
+        kernel.start();
+        assert!(
+            kernel
+                .order_emulator
+                .get_emulator()
+                .get_matching_core(&instrument_id)
+                .is_none()
+        );
+        kernel.start_trader().unwrap();
+
+        let commands = data_commands.get_messages();
+        let cache = kernel.cache.borrow();
+        let first_status = cache.order(&first_client_order_id).unwrap().status();
+        let second_status = cache.order(&second_client_order_id).unwrap().status();
+        drop(cache);
+        let emulator = kernel.order_emulator.get_emulator();
+        assert!(emulator.get_matching_core(&instrument_id).is_some());
+        assert_eq!(emulator.subscribed_quotes(), vec![instrument_id]);
+        assert_eq!(first_status, OrderStatus::Emulated);
+        assert_eq!(second_status, OrderStatus::Emulated);
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            DataCommand::Subscribe(SubscribeCommand::Quotes(command))
+                if command.instrument_id == instrument_id
+        )));
+
+        data_commands.clear();
+        drop(emulator);
+        kernel.stop_trader();
+        kernel.dispose();
+
+        let commands = data_commands.get_messages();
+        let emulator = kernel.order_emulator.get_emulator();
+        assert!(emulator.subscribed_quotes().is_empty());
+        assert!(emulator.get_matching_core(&instrument_id).is_none());
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))
+                if command.instrument_id == instrument_id
+        )));
+    }
+
+    #[rstest]
+    fn test_reset_resets_order_emulator_state() {
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let data_commands = register_data_command_handler("DataEngine.queue_execute.kernel_reset");
+        let instrument = crypto_perpetual_ethusdt();
+        let instrument_id = instrument.id();
+        let order = create_stop_market_order(&instrument, "O-KERNEL-RESET-001");
+        kernel
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        kernel
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+        assert!(
+            kernel
+                .order_emulator
+                .get_emulator()
+                .get_matching_core(&instrument_id)
+                .is_some()
+        );
+        kernel.stop_trader();
+        data_commands.clear();
+
+        kernel.reset();
+
+        let commands = data_commands.get_messages();
+        let emulator = kernel.order_emulator.get_emulator();
+        assert!(emulator.subscribed_quotes().is_empty());
+        assert!(emulator.get_matching_core(&instrument_id).is_none());
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))
+                if command.instrument_id == instrument_id
+        )));
+
+        drop(emulator);
+        kernel.dispose();
+    }
+}
